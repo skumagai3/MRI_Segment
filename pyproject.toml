@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mri-segment"
+version = "0.0.1"
+description = "3D brain tumour segmentation on multimodal MRI with a 3D U-Net"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [{ name = "Sam Kumagai" }]
+dependencies = ["numpy>=1.24", "nibabel>=5"]
+
+[project.optional-dependencies]
+figures = ["matplotlib>=3.7"]
+test = ["pytest>=7"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
