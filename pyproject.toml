@@ -9,11 +9,21 @@ description = "3D brain tumour segmentation on multimodal MRI with a 3D U-Net"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 authors = [{ name = "Sam Kumagai" }]
-dependencies = ["numpy>=1.24", "nibabel>=5"]
+dependencies = [
+    "numpy>=1.24",
+    "nibabel>=5",
+    "scipy>=1.10",
+    "pyyaml>=6",
+    "deepvoid @ git+https://github.com/skumagai3/deepvoid@7720cd6ae4fc9a6d36d2b2f4f4d37200482fec26",
+]
 
 [project.optional-dependencies]
+tf = ["tensorflow>=2.16"]
 figures = ["matplotlib>=3.7"]
 test = ["pytest>=7"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

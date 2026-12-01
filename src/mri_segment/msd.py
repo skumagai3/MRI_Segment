@@ -189,23 +189,205 @@ def cache_all(task: str | Path, folder: str | Path, cases: list[str] | None = No
     return cases
 
 
-def subject_split(cases: list[str], fractions=(0.7, 0.15, 0.15), seed: int = 12) -> dict:
+def mask_signature(image: np.ndarray) -> dict:
+    '''What :func:`case_groups` compares between cases.
+
+    ``brain_voxels`` is the number of voxels that are non-zero in any
+    channel, ``by_channels`` how many of those are non-zero in exactly 1, 2,
+    3 or 4 channels, and ``mask_hash`` a hash of the brain mask itself.
+    Rescaling a channel's intensities changes none of them.
+    '''
+    import hashlib
+    nonzero = (image != 0)
+    brain = nonzero.any(-1)
+    counts = np.bincount(nonzero.sum(-1)[brain], minlength=image.shape[-1] + 1)[1:]
+    return {'brain_voxels': int(brain.sum()), 'by_channels': counts.tolist(),
+            'mask_hash': hashlib.sha1(np.packbits(brain).tobytes()
+                                      + str(brain.shape).encode()).hexdigest()}
+
+
+def case_groups(cache: str | Path, cases: list[str]) -> list[list[str]]:
+    '''Groups of cases that share a brain mask, to keep together in the split.
+
+    Some cases in this dataset are the same scans with each channel's
+    intensities rescaled, mostly with different labels, and others share an
+    identical brain mask but have different images. Two cases are put in
+    the same group if their brain masks are identical (same hash) or they have
+    the same ``brain_voxels`` and ``by_channels`` (see :func:`mask_signature`).
+    Groups are joined transitively. Only groups of two or more cases are
+    returned. This finds cases that share a mask exactly; copies that were
+    processed differently would not be found.
+
+    The signatures are saved to ``cache/signatures.json`` and reused.
+    '''
+    cache = Path(cache)
+    path = cache / 'signatures.json'
+    sigs = json.loads(path.read_text()) if path.exists() else {}
+    todo = [c for c in cases if c not in sigs]
+    start = time.time()
+    for i, case in enumerate(todo):
+        with np.load(cache / f'{case}.npz') as f:
+            sigs[case] = mask_signature(f['image'])
+        if (i + 1) % 50 == 0 or i + 1 == len(todo):
+            path.write_text(json.dumps(sigs, indent=1))
+            print(f'checked {i + 1} of {len(todo)} cases; {_eta(i + 1, len(todo), start)}', flush=True)
+    parent = {c: c for c in cases}
+
+    def root(c):
+        while parent[c] != c:
+            parent[c] = parent[parent[c]]
+            c = parent[c]
+        return c
+
+    for key in (lambda s: s['mask_hash'], lambda s: (s['brain_voxels'], tuple(s['by_channels']))):
+        first = {}
+        for c in sorted(cases):
+            k = key(sigs[c])
+            if k in first:
+                parent[root(c)] = root(first[k])
+            else:
+                first[k] = c
+    groups = {}
+    for c in sorted(cases):
+        groups.setdefault(root(c), []).append(c)
+    return sorted(g for g in groups.values() if len(g) > 1)
+
+
+def subject_split(cases: list[str], fractions=(0.7, 0.15, 0.15), seed: int = 12,
+                  groups: list[list[str]] | None = None) -> dict:
     '''Random split of subjects into train, val and test, fixed by ``seed``.
 
     Every subject is in exactly one part, so no voxel of a validation or test
-    subject is ever seen in training.
+    subject is ever seen in training. With ``groups`` (from
+    :func:`case_groups`), the cases of a group always go to the same part, so a
+    copy of a test subject cannot be in training. The groups are dealt out
+    in random order, each to the part furthest below its target size, so the
+    part sizes can miss the fractions by a few subjects. Without ``groups``
+    the split is the same as before groups were added.
     '''
     if not np.isclose(sum(fractions), 1.0):
         raise ValueError('fractions must sum to 1')
-    order = np.random.default_rng(seed).permutation(sorted(cases))
-    n_val = int(round(fractions[1] * len(order)))
-    n_test = int(round(fractions[2] * len(order)))
-    n_train = len(order) - n_val - n_test
-    parts = {'train': order[:n_train], 'val': order[n_train:n_train + n_val],
-             'test': order[n_train + n_val:]}
-    return {k: sorted(v.tolist()) for k, v in parts.items()}
+    n = len(cases)
+    n_val = int(round(fractions[1] * n))
+    n_test = int(round(fractions[2] * n))
+    n_train = n - n_val - n_test
+    if groups is None:
+        order = np.random.default_rng(seed).permutation(sorted(cases))
+        parts = {'train': order[:n_train], 'val': order[n_train:n_train + n_val],
+                 'test': order[n_train + n_val:]}
+        return {k: sorted(v.tolist()) for k, v in parts.items()}
+    grouped = {c for g in groups for c in g}
+    if not grouped <= set(cases):
+        raise ValueError('groups contain cases that are not in cases')
+    units = [sorted(g) for g in groups] + [[c] for c in sorted(cases) if c not in grouped]
+    units = sorted(units)
+    rng = np.random.default_rng(seed)
+    targets = {'train': n_train, 'val': n_val, 'test': n_test}
+    parts = {k: [] for k in targets}
+    for i in rng.permutation(len(units)):
+        part = max(targets, key=lambda k: (targets[k] - len(parts[k])) / max(targets[k], 1))
+        parts[part].extend(units[i])
+    return {k: sorted(v) for k, v in parts.items()}
+
+
+# Version of the split method, stored in split.json. 1: random by subject
+# (no version field). 2: random by group of cases that share a brain mask.
+SPLIT_VERSION = 2
+SPLIT_METHODS = {1: 'random by subject', 2: 'random by group of cases that share a brain mask'}
+
+
+def save_split(path: str | Path, split: dict, seed: int, fractions) -> dict:
+    '''Write ``split`` to ``path``, or check it against the split already there.
+
+    A run trained on one split must never be scored on another, so an
+    existing file that differs is refused, with one exception: a file written
+    by an older split method (a lower ``version``, or none, which is version
+    1) is replaced, after keeping a copy as ``split_v<old version>.json`` next
+    to it. Returns what the file holds.
+    '''
+    path = Path(path)
+    record = {'version': SPLIT_VERSION, 'method': SPLIT_METHODS[SPLIT_VERSION], 'seed': seed,
+              'fractions': list(fractions), 'subjects': split}
+    if path.exists():
+        saved = json.loads(path.read_text())
+        old = saved.get('version', 1)
+        if old > SPLIT_VERSION:
+            raise ValueError(f'{path} was written by a newer split method (version {old}); '
+                             'update mri_segment')
+        if old == SPLIT_VERSION:
+            if saved['subjects'] != split:
+                raise ValueError(f'{path} holds a different split from the same method '
+                                 f'(version {old}), e.g. from another seed; runs may use it, so '
+                                 'it is not replaced')
+            print(f'{path} already holds this split (version {old})')
+            return saved
+        backup = path.with_name(f'split_v{old}.json')
+        backup.write_text(path.read_text())
+        print(f'{path} was written by split version {old} ({SPLIT_METHODS.get(old, "unknown")}); '
+              f'replaced by version {SPLIT_VERSION} ({SPLIT_METHODS[SPLIT_VERSION]}). '
+              f'The old file is kept as {backup.name}.')
+    path.write_text(json.dumps(record, indent=1))
+    return record
 
 
 def region_masks(labels: np.ndarray) -> dict[str, np.ndarray]:
     '''Boolean masks of the BraTS regions (WT, TC, ET) for a label array.'''
     return {name: np.isin(labels, ids) for name, ids in REGIONS.items()}
+
+
+def channel_stats(image: np.ndarray) -> dict:
+    '''Mean and standard deviation of each channel over its non-zero voxels.
+
+    Zero is the value outside the brain, and also where a channel's scan did
+    not cover part of the brain (in some subjects FLAIR is 0 over the back of
+    the brain while the other channels are not), so zeros are left out.
+    '''
+    mean, std = [], []
+    for k in range(image.shape[-1]):
+        v = image[..., k][image[..., k] != 0].astype(np.float64)
+        mean.append(float(v.mean()) if v.size else 0.0)
+        std.append(float(v.std()) if v.size > 1 and v.std() > 0 else 1.0)
+    return {'mean': mean, 'std': std}
+
+
+def to_local(cache: str | Path, out: str | Path, cases: list[str],
+             max_tumour_voxels: int = 20000, seed: int = 0) -> Path:
+    '''Unpack cached subjects into uncompressed arrays on local disk, for training.
+
+    For each case writes ``<case>_image.npy`` (as stored: int16 here),
+    ``<case>_labels.npy`` (uint8) and ``<case>_tumour.npz`` (for each tumour
+    label present, the indices of up to ``max_tumour_voxels`` of its voxels,
+    drawn at random, which the sampler uses to place crops on tumour). Writes
+    ``stats.json`` with each case's per-channel mean and standard deviation
+    (:func:`channel_stats`). Cases already unpacked are skipped. Prints
+    progress with an estimate of the time left.
+
+    The ``.npy`` files are read as memory maps, so only the crops being cut
+    are read from disk.
+    '''
+    cache, out = Path(cache), Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    stats_path = out / 'stats.json'
+    stats = json.loads(stats_path.read_text()) if stats_path.exists() else {}
+    todo = [c for c in cases if c not in stats or not (out / f'{c}_tumour.npz').exists()]
+    print(f'{len(cases) - len(todo)} of {len(cases)} cases already on local disk; {len(todo)} to do')
+    start = time.time()
+    rng = np.random.default_rng(seed)
+    for i, case in enumerate(todo):
+        c = load_case(cache / f'{case}.npz')
+        np.save(out / f'{case}_image.npy', c['image'])
+        np.save(out / f'{case}_labels.npy', c['labels'])
+        tumour = {}
+        for label in range(1, len(LABELS)):
+            idx = np.argwhere(c['labels'] == label)
+            if len(idx) > max_tumour_voxels:
+                idx = idx[rng.choice(len(idx), max_tumour_voxels, replace=False)]
+            if len(idx):
+                tumour[f'label{label}'] = idx.astype(np.int16)
+        np.savez(out / f'{case}_tumour.npz', **tumour)
+        stats[case] = channel_stats(c['image'])
+        if (i + 1) % 20 == 0 or i + 1 == len(todo):
+            stats_path.write_text(json.dumps(stats, indent=1))
+            print(f'unpacked {i + 1} of {len(todo)}; {_eta(i + 1, len(todo), start)}', flush=True)
+    stats_path.write_text(json.dumps(stats, indent=1))
+    return out
