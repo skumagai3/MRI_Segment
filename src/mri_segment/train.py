@@ -66,7 +66,7 @@ DEFAULTS = {
         'steps_per_epoch': 200,
         'voxels_per_epoch': None,
         'epochs': 80,
-        'tumour_fraction': 1 / 3,
+        'tumor_fraction': 1 / 3,
         'spatial': 'flips',
         'intensity': False,
         'workers': 4,           # threads building training batches on the CPU
@@ -141,7 +141,7 @@ def run(config: dict, seed: int | None = None) -> Path:
           f'({voxels / 1e6:.3g} million voxels)')
     train_data = CropSampler(load_subjects(cfg['data']['local'], split['train']), crop=tr['crop'],
                              batch_size=tr['batch_size'], steps_per_epoch=steps,
-                             tumour_fraction=tr['tumour_fraction'], spatial=tr['spatial'],
+                             tumor_fraction=tr['tumor_fraction'], spatial=tr['spatial'],
                              intensity=tr['intensity'], seed=cfg['seed'],
                              label_copies=n_outputs, divisor=2 ** (depth - 1),
                              workers=tr['workers'], use_multiprocessing=False)
@@ -150,7 +150,7 @@ def run(config: dict, seed: int | None = None) -> Path:
     val_source = CropSampler(load_subjects(cfg['data']['local'], split['val']),
                              crop=tr['val_crop'], batch_size=tr['val_batch_size'],
                              steps_per_epoch=tr['val_batches'],
-                             tumour_fraction=tr['tumour_fraction'], spatial='none',
+                             tumor_fraction=tr['tumor_fraction'], spatial='none',
                              seed=cfg['seed'] + 1, divisor=2 ** (depth - 1))
     val_batches = fixed_batches(val_source, tr['val_batches'])
 

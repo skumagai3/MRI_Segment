@@ -60,7 +60,7 @@ def test_label_scores_names():
     truth = cube((10, 10, 10), (2, 2, 2), (6, 6, 6), 2)
     s = metrics.label_scores(truth, truth)
     assert s['non_enhancing_f1'] == 1.0 and 'void_mcc' not in s
-    assert s['tumour_vs_background_mcc'] == 1.0
+    assert s['tumor_vs_background_mcc'] == 1.0
 
 
 def test_pooled_region_dice():

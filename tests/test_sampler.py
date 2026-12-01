@@ -13,7 +13,7 @@ def test_standardize_keeps_zeros():
 
 
 @pytest.mark.parametrize('crop,batch', [((32, 48, 32), 3), (48, 2)])
-def test_shapes_and_tumour_share(local, crop, batch):
+def test_shapes_and_tumor_share(local, crop, batch):
     s = CropSampler(load_subjects(local, ['S1', 'S2']), crop=crop, batch_size=batch,
                     steps_per_epoch=20, seed=1)
     x, y = s[0]
@@ -22,20 +22,20 @@ def test_shapes_and_tumour_share(local, crop, batch):
     assert y.shape == (batch, *shape) and y.dtype == np.int32
 
 
-def test_tumour_crops_drawn_per_crop(local):
-    # S2 is larger than the crop, so a random crop can miss its tumour; tumour crops cannot
+def test_tumor_crops_drawn_per_crop(local):
+    # S2 is larger than the crop, so a random crop can miss its tumor; tumor crops cannot
     subjects = load_subjects(local, ['S2'])
-    with_tumour = {}
+    with_tumor = {}
     for fraction in (0.0, 1 / 3, 1.0):
         s = CropSampler(subjects, crop=16, batch_size=2, steps_per_epoch=300, seed=4,
-                        tumour_fraction=fraction, spatial='none')
+                        tumor_fraction=fraction, spatial='none')
         crops = [y for i in range(len(s)) for y in s[i][1]]
-        with_tumour[fraction] = np.mean([(y > 0).any() for y in crops])
-    assert with_tumour[1.0] == 1.0
-    assert with_tumour[0.0] < with_tumour[1 / 3] < 1.0
-    # expected share: 1/3 + 2/3 * (share of random crops that happen to hit tumour)
-    expected = 1 / 3 + 2 / 3 * with_tumour[0.0]
-    assert abs(with_tumour[1 / 3] - expected) < 0.06
+        with_tumor[fraction] = np.mean([(y > 0).any() for y in crops])
+    assert with_tumor[1.0] == 1.0
+    assert with_tumor[0.0] < with_tumor[1 / 3] < 1.0
+    # expected share: 1/3 + 2/3 * (share of random crops that happen to hit tumor)
+    expected = 1 / 3 + 2 / 3 * with_tumor[0.0]
+    assert abs(with_tumor[1 / 3] - expected) < 0.06
 
 
 def test_padding_is_zero(local):
@@ -61,7 +61,7 @@ def test_reproducible_and_epochs_differ(local):
 def test_flips_keep_labels_aligned(local):
     s = CropSampler(load_subjects(local, ['S1']), crop=32, batch_size=4, spatial='flips', seed=2)
     x, y = s[0]
-    # in the synthetic subject the labels form nested cubes centred on the tumour;
+    # in the synthetic subject the labels form nested cubes centered on the tumor;
     # every labelled voxel must still lie inside the non-zero "brain"
     assert ((x != 0).any(-1) | (y == 0)).all()
 

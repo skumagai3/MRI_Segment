@@ -21,11 +21,11 @@ def test_to_local(local):
     image = np.load(local / 'S1_image.npy', mmap_mode='r')
     labels = np.load(local / 'S1_labels.npy')
     assert image.shape == (40, 52, 36, 4) and image.dtype == np.int16 and labels.shape == (40, 52, 36)
-    with np.load(local / 'S1_tumour.npz') as f:
+    with np.load(local / 'S1_tumor.npz') as f:
         assert sorted(f.files) == ['label1', 'label2', 'label3']
         for k in f.files:
             assert (labels[tuple(f[k].T)] == int(k[5:])).all()
-    with np.load(local / 'S3_tumour.npz') as f:
+    with np.load(local / 'S3_tumor.npz') as f:
         assert f.files == []
 
 

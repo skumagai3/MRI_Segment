@@ -50,13 +50,13 @@ def label_scores(pred: np.ndarray, truth: np.ndarray, mask: np.ndarray | None = 
 
     DeepVoid's ``scores`` also reports class 0 against the rest under the
     names ``void_mcc`` and ``void_iou``. With class 0 as background, that is
-    the whole tumour, so they are renamed ``tumour_vs_background_mcc`` and
-    ``tumour_vs_background_iou`` here.
+    the whole tumor, so they are renamed ``tumor_vs_background_mcc`` and
+    ``tumor_vs_background_iou`` here.
     '''
     cm = confusion_matrix(truth, pred, n_classes=len(LABELS), mask=mask)
     s = scores(cm, class_names=CLASS_NAMES)
-    s['tumour_vs_background_mcc'] = s.pop('void_mcc')
-    s['tumour_vs_background_iou'] = s.pop('void_iou')
+    s['tumor_vs_background_mcc'] = s.pop('void_mcc')
+    s['tumor_vs_background_iou'] = s.pop('void_iou')
     for i, name in enumerate(CLASS_NAMES[1:], start=1):
         if cm[i, :].sum() == 0 and cm[:, i].sum() == 0:      # absent from both: 0 / 0
             s[f'{name}_f1'] = 1.0 if _check(empty) == 'brats' else float('nan')
@@ -64,7 +64,7 @@ def label_scores(pred: np.ndarray, truth: np.ndarray, mask: np.ndarray | None = 
 
 
 def surface(mask: np.ndarray) -> np.ndarray:
-    '''Voxels of ``mask`` with at least one of their 6 neighbours outside it.'''
+    '''Voxels of ``mask`` with at least one of their 6 neighbors outside it.'''
     return mask & ~ndimage.binary_erosion(mask, structure=ndimage.generate_binary_structure(3, 1),
                                           border_value=0)
 

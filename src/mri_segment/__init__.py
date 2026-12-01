@@ -1,1 +1,1 @@
-'''3D brain tumour segmentation on multimodal MRI.'''
+'''3D brain tumor segmentation on multimodal MRI.'''

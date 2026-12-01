@@ -35,7 +35,7 @@ class MRIValidation(keras.callbacks.Callback):
       default early-stopping monitor.
 
     All counts are pooled over all validation crops before the Dice is taken,
-    so a crop without enhancing tumour does not need a convention.
+    so a crop without enhancing tumor never gives a Dice of 0/0.
     '''
 
     def __init__(self, batches: list, ema=None, predictor=None):

@@ -1,10 +1,10 @@
-'''The Medical Segmentation Decathlon brain tumour task (Task01_BrainTumour).
+'''The Medical Segmentation Decathlon brain tumor task (Task01_BrainTumour).
 
 484 labelled multimodal MRI cases, each a 4D NIfTI image of shape
 (240, 240, 155, 4) at 1 mm isotropic spacing with the channels FLAIR, T1w,
 T1gd and T2w, and a label image of shape (240, 240, 155):
 
-    0 background, 1 edema, 2 non-enhancing tumour, 3 enhancing tumour
+    0 background, 1 edema, 2 non-enhancing tumor, 3 enhancing tumor
 
 (from the dataset's ``dataset.json``). The data are licensed CC-BY-SA 4.0.
 The Decathlon is described by Simpson et al. 2019 (arXiv:1902.09063) and
@@ -28,12 +28,12 @@ import numpy as np
 
 URL = 'https://msd-for-monai.s3-us-west-2.amazonaws.com/Task01_BrainTumour.tar'
 CHANNELS = ('FLAIR', 'T1w', 'T1gd', 'T2w')
-LABELS = ('background', 'edema', 'non-enhancing tumour', 'enhancing tumour')
+LABELS = ('background', 'edema', 'non-enhancing tumor', 'enhancing tumor')
 
-# The regions BraTS is scored on, as sets of MSD labels: whole tumour (all
-# tumour labels), tumour core (everything but edema) and enhancing tumour.
+# The regions BraTS is scored on, as sets of MSD labels: whole tumor (all
+# tumor labels), tumor core (everything but edema) and enhancing tumor.
 REGIONS = {'WT': (1, 2, 3), 'TC': (2, 3), 'ET': (3,)}
-REGION_NAMES = {'WT': 'whole tumour', 'TC': 'tumour core', 'ET': 'enhancing tumour'}
+REGION_NAMES = {'WT': 'whole tumor', 'TC': 'tumor core', 'ET': 'enhancing tumor'}
 
 
 def _eta(done: int, total: int, start: float) -> str:
@@ -132,7 +132,7 @@ def preprocess(task: str | Path, case: str) -> dict:
     x, y, affine = read_case(task, case)
     box = brain_box(x)
     if (y > 0).sum() != (y[box] > 0).sum():
-        raise ValueError(f'{case}: tumour labels outside the brain bounding box')
+        raise ValueError(f'{case}: tumor labels outside the brain bounding box')
     xc, yc = x[box], y[box]
     whole = np.array_equal(xc, np.round(xc))
     fits = xc.min() >= np.iinfo(np.int16).min and xc.max() <= np.iinfo(np.int16).max
@@ -351,13 +351,13 @@ def channel_stats(image: np.ndarray) -> dict:
 
 
 def to_local(cache: str | Path, out: str | Path, cases: list[str],
-             max_tumour_voxels: int = 20000, seed: int = 0) -> Path:
+             max_tumor_voxels: int = 20000, seed: int = 0) -> Path:
     '''Unpack cached subjects into uncompressed arrays on local disk, for training.
 
     For each case writes ``<case>_image.npy`` (as stored: int16 here),
-    ``<case>_labels.npy`` (uint8) and ``<case>_tumour.npz`` (for each tumour
-    label present, the indices of up to ``max_tumour_voxels`` of its voxels,
-    drawn at random, which the sampler uses to place crops on tumour). Writes
+    ``<case>_labels.npy`` (uint8) and ``<case>_tumor.npz`` (for each tumor
+    label present, the indices of up to ``max_tumor_voxels`` of its voxels,
+    drawn at random, which the sampler uses to place crops on tumor). Writes
     ``stats.json`` with each case's per-channel mean and standard deviation
     (:func:`channel_stats`). Cases already unpacked are skipped. Prints
     progress with an estimate of the time left.
@@ -369,7 +369,7 @@ def to_local(cache: str | Path, out: str | Path, cases: list[str],
     out.mkdir(parents=True, exist_ok=True)
     stats_path = out / 'stats.json'
     stats = json.loads(stats_path.read_text()) if stats_path.exists() else {}
-    todo = [c for c in cases if c not in stats or not (out / f'{c}_tumour.npz').exists()]
+    todo = [c for c in cases if c not in stats or not (out / f'{c}_tumor.npz').exists()]
     print(f'{len(cases) - len(todo)} of {len(cases)} cases already on local disk; {len(todo)} to do')
     start = time.time()
     rng = np.random.default_rng(seed)
@@ -377,14 +377,14 @@ def to_local(cache: str | Path, out: str | Path, cases: list[str],
         c = load_case(cache / f'{case}.npz')
         np.save(out / f'{case}_image.npy', c['image'])
         np.save(out / f'{case}_labels.npy', c['labels'])
-        tumour = {}
+        tumor = {}
         for label in range(1, len(LABELS)):
             idx = np.argwhere(c['labels'] == label)
-            if len(idx) > max_tumour_voxels:
-                idx = idx[rng.choice(len(idx), max_tumour_voxels, replace=False)]
+            if len(idx) > max_tumor_voxels:
+                idx = idx[rng.choice(len(idx), max_tumor_voxels, replace=False)]
             if len(idx):
-                tumour[f'label{label}'] = idx.astype(np.int16)
-        np.savez(out / f'{case}_tumour.npz', **tumour)
+                tumor[f'label{label}'] = idx.astype(np.int16)
+        np.savez(out / f'{case}_tumor.npz', **tumor)
         stats[case] = channel_stats(c['image'])
         if (i + 1) % 20 == 0 or i + 1 == len(todo):
             stats_path.write_text(json.dumps(stats, indent=1))

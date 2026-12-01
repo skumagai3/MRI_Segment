@@ -17,13 +17,13 @@ What is kept from DeepVoid's sampler:
 What is new:
 
 - each crop comes from a randomly chosen subject and, with probability
-  ``tumour_fraction`` (1/3 by default), is placed so it contains a voxel of
-  one of the tumour labels present in that subject, the label chosen at
+  ``tumor_fraction`` (1/3 by default), is placed so it contains a voxel of
+  one of the tumor labels present in that subject, the label chosen at
   random. nnU-Net uses the same share and the same choice of label
   (arXiv:1904.08128, p. 17), but fixes the number of such crops per batch,
   rounded and at least 1: that is 1 of 2 crops at batch 2 and 3 of 8 at
   batch 8. Drawing each crop separately gives every batch size the same
-  expected share, so runs with different batch sizes see tumour equally
+  expected share, so runs with different batch sizes see tumor equally
   often;
 - crops can be any shape (each side a multiple of 16 for a depth-5 U-Net),
   and are zero-padded where they reach past the brain's bounding box;
@@ -68,8 +68,8 @@ class Subject:
         self.case = case
         self.image = np.load(folder / f'{case}_image.npy', mmap_mode='r')    # (x, y, z, 4)
         self.labels = np.load(folder / f'{case}_labels.npy', mmap_mode='r')  # (x, y, z)
-        with np.load(folder / f'{case}_tumour.npz') as f:
-            self.tumour = {int(k[5:]): f[k] for k in f.files}     # label -> (n, 3) voxel indices
+        with np.load(folder / f'{case}_tumor.npz') as f:
+            self.tumor = {int(k[5:]): f[k] for k in f.files}     # label -> (n, 3) voxel indices
         self.mean = np.asarray(stats['mean'], np.float32)
         self.std = np.asarray(stats['std'], np.float32)
         self.shape = np.array(self.labels.shape)
@@ -112,8 +112,8 @@ class CropSampler(keras.utils.PyDataset):
         Crop shape (x, y, z), or one side for a cube.
     batch_size, steps_per_epoch:
         Crops per batch, batches per epoch.
-    tumour_fraction:
-        Probability that a crop is placed so it contains tumour.
+    tumor_fraction:
+        Probability that a crop is placed so it contains tumor.
     spatial:
         ``'none'``, ``'lr'``, ``'flips'`` or ``'cube'``; see the module docstring.
     intensity:
@@ -128,7 +128,7 @@ class CropSampler(keras.utils.PyDataset):
     '''
 
     def __init__(self, subjects: list[Subject], crop=96, batch_size: int = 8,
-                 steps_per_epoch: int = 200, tumour_fraction: float = 1 / 3,
+                 steps_per_epoch: int = 200, tumor_fraction: float = 1 / 3,
                  spatial: str = 'flips', intensity: bool = False, seed: int = 0,
                  label_copies: int = 1, divisor: int = 16, **kwargs):
         super().__init__(**kwargs)
@@ -138,7 +138,7 @@ class CropSampler(keras.utils.PyDataset):
         if spatial == 'cube' and len(set(self.crop.tolist())) > 1:
             raise ValueError("spatial='cube' permutes axes, so it needs a cubic crop")
         self.subjects, self.batch_size, self.steps = subjects, batch_size, steps_per_epoch
-        self.tumour_fraction = float(tumour_fraction)
+        self.tumor_fraction = float(tumor_fraction)
         self.spatial, self.intensity, self.seed = spatial, intensity, seed
         self.label_copies = label_copies
         self.set_epoch(0)
@@ -158,7 +158,7 @@ class CropSampler(keras.utils.PyDataset):
         y = np.zeros((b, *self.crop), np.uint8)
         for i in range(b):
             s = self.subjects[rng.integers(len(self.subjects))]
-            origin = self._origin(s, rng, tumour=rng.random() < self.tumour_fraction)
+            origin = self._origin(s, rng, tumor=rng.random() < self.tumor_fraction)
             x[i], y[i] = self._cut(s, origin)
             if self.intensity:
                 x[i] = _intensity(x[i], y[i], rng)
@@ -166,19 +166,19 @@ class CropSampler(keras.utils.PyDataset):
         y = y.astype(np.int32)
         return x, (y,) * self.label_copies if self.label_copies > 1 else y
 
-    def _origin(self, s: Subject, rng, tumour: bool) -> np.ndarray:
+    def _origin(self, s: Subject, rng, tumor: bool) -> np.ndarray:
         '''Crop corner on the subject's grid; may be negative or reach past the end.
 
         Along an axis where the brain is smaller than the crop, the crop
         covers it entirely; otherwise the crop lies inside the brain box.
-        A tumour crop also contains a random voxel of a random tumour label
+        A tumor crop also contains a random voxel of a random tumor label
         present in the subject.
         '''
         lo = np.minimum(0, s.shape - self.crop)
         hi = np.maximum(0, s.shape - self.crop)
-        if tumour and s.tumour:
-            label = list(s.tumour)[rng.integers(len(s.tumour))]
-            v = s.tumour[label][rng.integers(len(s.tumour[label]))]
+        if tumor and s.tumor:
+            label = list(s.tumor)[rng.integers(len(s.tumor))]
+            v = s.tumor[label][rng.integers(len(s.tumor[label]))]
             lo, hi = np.maximum(lo, v - self.crop + 1), np.minimum(hi, v)
         return lo + (rng.random(3) * (hi - lo + 1)).astype(int)
 
