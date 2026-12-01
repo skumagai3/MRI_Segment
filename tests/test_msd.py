@@ -71,3 +71,11 @@ def test_save_split_versions(tmp_path):
     path.write_text(json.dumps({'version': msd.SPLIT_VERSION + 1, 'subjects': new}))
     with pytest.raises(ValueError):                                     # newer version
         msd.save_split(path, new, 12, (0.7, 0.15, 0.15))
+
+
+def test_open_npz_reads_like_np_load(tmp_path):
+    a = np.arange(24, dtype=np.int16).reshape(2, 3, 4)
+    np.savez_compressed(tmp_path / 'c.npz', image=a, shape=np.array(a.shape))
+    with msd.open_npz(tmp_path / 'c.npz') as f:
+        assert np.array_equal(f['image'], a)
+    assert np.array_equal(msd.load_case(tmp_path / 'c.npz')['shape'], a.shape)

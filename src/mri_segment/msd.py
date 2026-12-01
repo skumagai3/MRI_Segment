@@ -19,9 +19,11 @@ can be chosen later.
 from __future__ import annotations
 
 import json
+import os
 import tarfile
 import time
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -155,8 +157,26 @@ def save_case(case: dict, path: str | Path) -> None:
     tmp.replace(path)
 
 
+@contextmanager
+def open_npz(path: str | Path):
+    '''``np.load`` of a cached ``.npz``, dropped from the file cache when done.
+
+    Reading every case once through the Google Drive mount took Colab's
+    system RAM to about 26 GB, mostly Linux's file cache (13 GB of it still
+    held after the run) and the Drive process, while Python itself used about
+    0.3 GB. Each case is read once per pass, so keeping it cached gains
+    nothing. ``posix_fadvise`` does not exist on
+    macOS or Windows; there the file is just read.
+    '''
+    with open(path, 'rb') as fh:
+        with np.load(fh) as f:
+            yield f
+        if hasattr(os, 'posix_fadvise'):
+            os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
 def load_case(path: str | Path) -> dict:
-    with np.load(path) as f:
+    with open_npz(path) as f:
         return {k: f[k] for k in f.files}
 
 
@@ -179,7 +199,7 @@ def cache_all(task: str | Path, folder: str | Path, cases: list[str] | None = No
             print(f'cached {i + 1} of {len(todo)}; {_eta(i + 1, len(todo), start)}', flush=True)
     summary = {}
     for case in cases:
-        with np.load(folder / f'{case}.npz') as f:
+        with open_npz(folder / f'{case}.npz') as f:
             summary[case] = {'shape': f['shape'].tolist(), 'box': f['box'].tolist(),
                              'cropped_shape': list(f['labels'].shape),
                              'label_counts': f['label_counts'].tolist(),
@@ -226,7 +246,7 @@ def case_groups(cache: str | Path, cases: list[str]) -> list[list[str]]:
     todo = [c for c in cases if c not in sigs]
     start = time.time()
     for i, case in enumerate(todo):
-        with np.load(cache / f'{case}.npz') as f:
+        with open_npz(cache / f'{case}.npz') as f:
             sigs[case] = mask_signature(f['image'])
         if (i + 1) % 50 == 0 or i + 1 == len(todo):
             path.write_text(json.dumps(sigs, indent=1))
