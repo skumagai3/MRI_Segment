@@ -79,3 +79,26 @@ def test_open_npz_reads_like_np_load(tmp_path):
     with msd.open_npz(tmp_path / 'c.npz') as f:
         assert np.array_equal(f['image'], a)
     assert np.array_equal(msd.load_case(tmp_path / 'c.npz')['shape'], a.shape)
+
+
+def test_nnunet_folds_match_kfold():
+    cases = [f'BRATS_{i:03d}' for i in range(484, 0, -1)]
+    folds = msd.nnunet_folds(cases)
+    assert [len(f['val']) for f in folds] == [97, 97, 97, 97, 96]
+    assert sorted(sum((f['val'] for f in folds), [])) == sorted(cases)
+    for f in folds:
+        assert sorted(f['train'] + f['val']) == sorted(cases)
+    try:
+        from sklearn.model_selection import KFold
+    except ImportError:
+        return
+    keys = np.sort(cases)
+    for f, (tr, va) in zip(folds, KFold(5, shuffle=True, random_state=12345).split(keys)):
+        assert f['train'] == keys[tr].tolist() and f['val'] == keys[va].tolist()
+
+
+def test_save_nnunet_fold(tmp_path):
+    cases = [f'BRATS_{i:03d}' for i in range(1, 21)]
+    split = msd.save_nnunet_fold(tmp_path / 'fold.json', cases, 2)
+    assert split['test'] == split['val'] and not set(split['val']) & set(split['train'])
+    assert json.loads((tmp_path / 'fold.json').read_text())['subjects'] == split

@@ -310,6 +310,43 @@ def subject_split(cases: list[str], fractions=(0.7, 0.15, 0.15), seed: int = 12,
     return {k: sorted(v) for k, v in parts.items()}
 
 
+def nnunet_folds(cases: list[str], n_folds: int = 5, seed: int = 12345) -> list[dict]:
+    '''nnU-Net's default cross-validation folds of ``cases``.
+
+    The same folds as nnU-Net v1's ``do_split`` (nnunet 1.7.1,
+    ``network_trainer.py``): the case names sorted, then scikit-learn's
+    ``KFold(n_splits=5, shuffle=True, random_state=12345)``. KFold is written
+    out here so scikit-learn isn't needed. The folds are by case, not by group,
+    so rescaled copies of a case can be in training while it is in validation.
+    '''
+    keys = np.sort(np.asarray(cases))
+    order = np.arange(len(keys))
+    np.random.RandomState(seed).shuffle(order)
+    sizes = np.full(n_folds, len(keys) // n_folds)
+    sizes[:len(keys) % n_folds] += 1
+    folds, start = [], 0
+    for size in sizes:
+        val = np.zeros(len(keys), bool)
+        val[order[start:start + size]] = True
+        start += size
+        folds.append({'train': keys[~val].tolist(), 'val': keys[val].tolist()})
+    return folds
+
+
+def save_nnunet_fold(path: str | Path, cases: list[str], fold: int) -> dict:
+    '''Write fold ``fold`` of :func:`nnunet_folds` as a split file for training.
+
+    The held-out fold is both the validation and the test part, so the test
+    scores are the cross-validation scores for this fold, as nnU-Net reports
+    them. It is also used to pick the epoch kept, which nnU-Net doesn't do.
+    '''
+    f = nnunet_folds(cases)[fold]
+    split = {'method': "nnU-Net's default 5-fold cross-validation (by case)", 'fold': fold,
+             'subjects': {'train': f['train'], 'val': f['val'], 'test': f['val']}}
+    Path(path).write_text(json.dumps(split, indent=1))
+    return split['subjects']
+
+
 # Version of the split method, stored in split.json. 1: random by subject
 # (no version field). 2: random by group of cases that share a brain mask.
 SPLIT_VERSION = 2
