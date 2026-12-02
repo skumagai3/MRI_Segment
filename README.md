@@ -63,6 +63,14 @@ non-enhancing tumor and enhancing tumor. The cases come from the BraTS 2016
 and 2017 challenges, so the BraTS papers are cited below too, as the BraTS
 2017 data page asks.
 
+## Future work
+
+Train and test on the BraTS 2021 data (Baid et al. 2021). It's larger than
+this task, with 1,251 labelled training cases, and every case's labels were
+reviewed by neuroradiologists for 2021. Access is through a Synapse
+registration, and the validation labels are hidden, so validation scores come
+from the challenge's online evaluation.
+
 ## References
 
 Data:
@@ -93,6 +101,9 @@ Data:
   Radiomic Features for the Pre-operative Scans of the TCGA-LGG collection,
   The Cancer Imaging Archive,
   [doi:10.7937/K9/TCIA.2017.GJQ7R0EF](https://doi.org/10.7937/K9/TCIA.2017.GJQ7R0EF)
+- Baid, U., Ghodasara, S., Mohan, S., et al. 2021, The RSNA-ASNR-MICCAI
+  BraTS 2021 Benchmark on Brain Tumor Segmentation and Radiogenomic
+  Classification, [arXiv:2107.02314](https://arxiv.org/abs/2107.02314)
 
 Methods (the crop size, tumor sampling, normalization and scoring rules
 used here come from these, as the notebooks say where they're used):
