@@ -19,9 +19,30 @@ scores the BraTS challenges use.
 
 ## Status
 
-The data notebook has run on the full dataset, and the training code is
-written and tested on small synthetic data. There are no full training runs
-or results yet.
+The data notebook has run on the full dataset, and one full training run
+has finished. Its results are below and are preliminary.
+
+## Preliminary results
+
+One training run (one seed) with 96³ crops at batch 8, trained on 338
+subjects. The model from the epoch with the best validation score (epoch 50
+of 57) was scored on 73 held-out test subjects. Repeated scans of the same
+patient are always kept in the same split (see `notebooks/01_data.ipynb`).
+This is my own split, so these numbers can't be compared directly with
+published results.
+
+| Region | Mean Dice | Median Dice | Mean HD95 (mm) |
+|---|---|---|---|
+| Whole tumor (WT) | 0.911 | 0.925 | 6.20 |
+| Tumor core (TC) | 0.787 | 0.889 | 10.3 |
+| Enhancing tumor (ET) | 0.748 | 0.867 | 6.37 |
+
+Mean Dice per label: edema 0.823, non-enhancing tumor 0.590, enhancing
+tumor 0.748.
+
+In 3 of the 73 test subjects the model found no enhancing tumor where there
+was some, so those get an ET Dice of 0. HD95 isn't defined for them, which
+means the ET HD95 is the mean over the other 70.
 
 ## Notebooks
 
