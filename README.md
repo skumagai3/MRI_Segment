@@ -44,6 +44,25 @@ In 3 of the 73 test subjects the model found no enhancing tumor where there
 was some, so those get an ET Dice of 0. HD95 isn't defined for them, which
 means the ET HD95 is the mean over the other 70.
 
+To compare with published numbers, I also trained the same setup on fold 0
+of nnU-Net's default 5-fold cross-validation of all 484 cases (rebuilt from
+nnU-Net's code; `CV_FOLD` in `notebooks/03_crop_comparison.ipynb`) and scored
+it on that fold's 97 held-out cases.
+
+| Mean Dice | Edema | Non-enhancing | Enhancing |
+|---|---|---|---|
+| This repo, my split (73 test subjects) | 0.823 | 0.590 | 0.748 |
+| This repo, nnU-Net's fold 0 (97 cases) | 0.786 | 0.594 | 0.760 |
+| nnU-Net, 5-fold cross-validation (Isensee et al. 2021, Table F.2) | 0.810 | 0.620 | 0.793 |
+
+This is one fold against nnU-Net's mean over five. The epoch kept was picked
+on the same 97 held-out cases, while nnU-Net keeps its last epoch (here the
+best and last epochs were 0.0001 apart on validation). nnU-Net's folds are
+split by case, not by patient, so 36 of the 97 held-out cases have a rescaled
+copy of the same scan in training. Those 36 score 0.822 / 0.640 / 0.852 and
+the other 61 score 0.765 / 0.567 / 0.706, so scores on these folds, nnU-Net's
+included, are probably higher than they would be on new patients.
+
 ## Notebooks
 
 They're written for Google Colab and run top to bottom with "Run all".
