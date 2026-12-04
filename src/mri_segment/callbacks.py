@@ -5,21 +5,27 @@ meaning here. ``MRIValidation`` scores the same fixed validation crops every
 epoch and logs per-label and per-region Dice. Like DeepVoid's, it uses the
 averaged weights when given DeepVoid's ``EMA``, and its numbers go into the
 epoch logs that DeepVoid's ``RunState`` writes to ``log.csv`` and uses for
-early stopping. Requires TensorFlow / Keras 3.
+early stopping. With a log folder it also writes one validation slice per
+epoch to TensorBoard, as DeepVoid's does. Requires TensorFlow / Keras 3.
 '''
 
 from __future__ import annotations
 
 import contextlib
 import time
+from pathlib import Path
 
 import keras
 import numpy as np
+import tensorflow as tf
 
 from deepvoid.evaluate import confusion_matrix
 
 from .metrics import CLASS_NAMES, mean_region_dice
 from .msd import REGIONS
+
+# Label colors for the TensorBoard slice: background, edema, non-enhancing, enhancing.
+PALETTE = np.array([[0, 0, 0], [0, 200, 0], [220, 0, 0], [255, 220, 0]], np.uint8)
 
 
 class MRIValidation(keras.callbacks.Callback):
@@ -38,17 +44,23 @@ class MRIValidation(keras.callbacks.Callback):
     so a crop without enhancing tumor never gives a Dice of 0/0.
     '''
 
-    def __init__(self, batches: list, ema=None, predictor=None):
+    def __init__(self, batches: list, ema=None, predictor=None, log_dir: str | Path | None = None):
         super().__init__()
         self.batches, self.ema, self.predictor = batches, ema, predictor
+        self.writer = None
+        if log_dir is not None:
+            self.writer = tf.summary.create_file_writer(str(Path(log_dir) / 'validation'))
+            self.slice = slice_with_most_tumor(batches)
 
     def on_epoch_end(self, epoch, logs=None):
         cm, nll, count = 0, 0.0, 0
         tp, fp, fn = ({r: 0 for r in REGIONS} for _ in range(3))
         with self.ema.swapped() if self.ema else contextlib.nullcontext():
-            for x, y in self.batches:
+            for i, (x, y) in enumerate(self.batches):
                 p = np.asarray((self.predictor or self.model).predict_on_batch(x), np.float32)
                 pred = p.argmax(-1)
+                if self.writer is not None and i == self.slice[0]:
+                    shown = pred[self.slice[1], :, :, self.slice[2]]
                 cm = cm + confusion_matrix(y, pred, n_classes=len(CLASS_NAMES))
                 nll += -np.log(np.clip(np.take_along_axis(p, y[..., None].astype(int), -1),
                                        1e-7, 1)).sum()
@@ -67,6 +79,49 @@ class MRIValidation(keras.callbacks.Callback):
                          if i > 0})
             logs.update({f'val_dice_{r}': float(regions[r]) for r in REGIONS})
             logs['val_mean_region_dice'] = regions['mean']
+        if self.writer is not None:
+            b, c, k = self.slice
+            x, y = self.batches[b]
+            flair = np.asarray(x)[c, :, :, k, 0]
+            lo, hi = np.percentile(flair, [1, 99])
+            gray = (np.clip((flair - lo) / max(hi - lo, 1e-6), 0, 1) * 255).astype(np.uint8)
+            image = np.concatenate([np.repeat(gray[..., None], 3, -1),
+                                    PALETTE[np.asarray(y)[c, :, :, k]], PALETTE[shown]], axis=1)
+            with self.writer.as_default():
+                tf.summary.image('validation slice: FLAIR, truth, prediction', image[None], step=epoch)
+            self.writer.flush()
+
+
+def slice_with_most_tumor(batches: list) -> tuple[int, int, int]:
+    '''(batch, crop, z) of the axial slice with the most tumor voxels in the validation crops.'''
+    best, where = -1, (0, 0, 0)
+    for b, (_, y) in enumerate(batches):
+        counts = (np.asarray(y) > 0).sum(axis=(1, 2))        # per crop and z
+        c, k = np.unravel_index(int(counts.argmax()), counts.shape)
+        if counts[c, k] > best:
+            best, where = int(counts[c, k]), (b, int(c), int(k))
+    return where
+
+
+def backfill_tensorboard(rows: list[dict], log_dir: str | Path) -> None:
+    '''Write the epochs in ``log.csv`` rows as TensorBoard scalars, named as Keras names them.
+
+    For a run that is resumed without TensorBoard logs, so its curves start at
+    the first epoch rather than at the restart.
+    '''
+    log_dir = Path(log_dir)
+    writers = {'train': tf.summary.create_file_writer(str(log_dir / 'train')),
+               'validation': tf.summary.create_file_writer(str(log_dir / 'validation'))}
+    for row in rows:
+        epoch = int(row['epoch'])
+        for key, value in row.items():
+            if key == 'epoch':
+                continue
+            part, name = ('validation', key[4:]) if key.startswith('val_') else ('train', key)
+            with writers[part].as_default():
+                tf.summary.scalar(f'epoch_{name}', float(value), step=epoch)
+    for w in writers.values():
+        w.flush()
 
 
 class ETA(keras.callbacks.Callback):

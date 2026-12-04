@@ -18,6 +18,8 @@ a seed), holding:
 - ``log.csv``: one row per epoch, rewritten in full each epoch
 - ``best.keras``: the model at the best validation score (averaged weights)
 - ``last.keras``, ``ema.npz``, ``state.json``: what a resumed run needs
+- ``tensorboard/``: losses, validation scores and a validation slice per
+  epoch, written on local disk and copied here after each epoch
 - ``test_scores.json``: per-label and per-region scores for each test
   subject, and their mean and median
 
@@ -34,6 +36,8 @@ be given the same amount of data. Exactly one of the two is set.
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 from pathlib import Path
 
 import keras
@@ -44,7 +48,7 @@ from deepvoid.config import merge, save_config
 from deepvoid.losses import DeepSupervisionLoss, DiceSCCE, deep_supervision_weights
 from deepvoid.models import main_output
 
-from .callbacks import ETA, MRIValidation
+from .callbacks import ETA, MRIValidation, backfill_tensorboard
 from .metrics import label_scores, region_scores
 from .models import build, load_model
 from .predict import predict_subject
@@ -179,10 +183,20 @@ def run(config: dict, seed: int | None = None) -> Path:
     ema = EMA(tr['ema']) if tr['ema'] else None
     if ema and resuming and (out / 'ema.npz').exists():
         ema.load(out / 'ema.npz')
+    # TensorBoard logs go to local disk and RunState copies them to the run
+    # folder after each epoch, as in DeepVoid. A run resumed without them
+    # gets its earlier epochs from log.csv.
+    tb_local = Path(tempfile.gettempdir()) / 'mri_segment_tensorboard' / cfg['name']
+    if resuming and not tb_local.exists():
+        if (out / 'tensorboard').exists():
+            shutil.copytree(out / 'tensorboard', tb_local)
+        else:
+            backfill_tensorboard(read_log(out / 'log.csv'), tb_local)
     callbacks = ([ema] if ema else []) + [
-        MRIValidation(val_batches, ema, predictor=predictor),
+        MRIValidation(val_batches, ema, predictor=predictor, log_dir=tb_local),
+        keras.callbacks.TensorBoard(str(tb_local), write_graph=False),
         RunState(out, train_data, monitor=es['monitor'], patience=es['patience'],
-                 min_delta=es['min_delta'], ema=ema, state=state,
+                 min_delta=es['min_delta'], ema=ema, tb_local=tb_local, state=state,
                  rows=read_log(out / 'log.csv'), best_model=predictor),
         ETA(tr['epochs']),
     ]

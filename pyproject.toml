@@ -14,6 +14,7 @@ dependencies = [
     "nibabel>=5",
     "scipy>=1.10",
     "pyyaml>=6",
+    "tensorboard>=2.16",
     "deepvoid @ git+https://github.com/skumagai3/deepvoid@7720cd6ae4fc9a6d36d2b2f4f4d37200482fec26",
 ]
 
