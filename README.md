@@ -19,8 +19,8 @@ scores the BraTS challenges use.
 
 ## Status
 
-The data notebook has run on the full dataset, and one full training run
-has finished. Its results are below and are preliminary.
+The data notebook has run on the full dataset, and the first training runs
+have finished. Their results are below and are preliminary.
 
 ## Preliminary results
 
@@ -44,24 +44,37 @@ In 3 of the 73 test subjects the model found no enhancing tumor where there
 was some, so those get an ET Dice of 0. HD95 isn't defined for them, which
 means the ET HD95 is the mean over the other 70.
 
-To compare with published numbers, I also trained the same setup on fold 0
-of nnU-Net's default 5-fold cross-validation of all 484 cases (rebuilt from
-nnU-Net's code; `CV_FOLD` in `notebooks/03_crop_comparison.ipynb`) and scored
-it on that fold's 97 held-out cases.
+To compare with published numbers, I also trained the same setup on all
+five folds of nnU-Net's default 5-fold cross-validation of the 484 cases
+(rebuilt from nnU-Net's code; `CV_FOLD` in
+`notebooks/03_crop_comparison.ipynb`). Each case is scored once, by the model
+that didn't train on it, and the table gives the mean over all 484.
 
 | Mean Dice | Edema | Non-enhancing | Enhancing |
 |---|---|---|---|
 | This repo, my split (73 test subjects) | 0.823 | 0.590 | 0.748 |
-| This repo, nnU-Net's fold 0 (97 cases) | 0.786 | 0.594 | 0.760 |
+| This repo, nnU-Net's 5 folds (484 cases) | 0.795 | 0.593 | 0.778 |
 | nnU-Net, 5-fold cross-validation (Isensee et al. 2021, Table F.2) | 0.810 | 0.620 | 0.793 |
 
-This is one fold against nnU-Net's mean over five. The epoch kept was picked
-on the same 97 held-out cases, while nnU-Net keeps its last epoch (here the
-best and last epochs were 0.0001 apart on validation). nnU-Net's folds are
-split by case, not by patient, so 36 of the 97 held-out cases have a rescaled
-copy of the same scan in training. Those 36 score 0.822 / 0.640 / 0.852 and
-the other 61 score 0.765 / 0.567 / 0.706, so scores on these folds, nnU-Net's
-included, are probably higher than they would be on new patients.
+Mean region Dice for each fold:
+
+| Fold | WT | TC | ET |
+|---|---|---|---|
+| 0 | 0.897 | 0.793 | 0.760 |
+| 1 | 0.901 | 0.822 | 0.764 |
+| 2 | 0.902 | 0.822 | 0.779 |
+| 3 | 0.891 | 0.807 | 0.827 |
+| 4 | 0.904 | 0.817 | 0.761 |
+
+Each fold is one run with one seed, and the epoch kept was picked on the same
+held-out cases it was scored on, while nnU-Net keeps its last epoch. nnU-Net
+also trains on 128³ crops instead of 96³, and for much longer. Its folds are
+split by case, not by patient, so 259 of the 484 cases share a brain mask
+with a case in their fold's training set, most of them because a rescaled
+copy of the same scan is there. Those 259 score 0.817 / 0.584 / 0.818 and the
+other 225 score 0.769 / 0.602 / 0.732, so edema and enhancing tumor scores
+on these folds, nnU-Net's included, are probably higher than they would be on
+new patients.
 
 ## Notebooks
 
