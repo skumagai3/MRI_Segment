@@ -125,13 +125,15 @@ def brain_box(x: np.ndarray) -> tuple[slice, slice, slice]:
     return tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
 
 
-def preprocess(task: str | Path, case: str) -> dict:
+def preprocess(task: str | Path, case: str, read=read_case) -> dict:
     '''One case cropped to its brain bounding box, with what is needed to undo the crop.
 
     Intensities are whole numbers in this dataset, so they are stored as int16
-    when they fit (checked here), which loses nothing.
+    when they fit (checked here), which loses nothing. ``read(task, case)``
+    reads a case as in :func:`read_case`; another dataset passes its own
+    reader (e.g. :func:`mri_segment.brats21.read_case`).
     '''
-    x, y, affine = read_case(task, case)
+    x, y, affine = read(task, case)
     box = brain_box(x)
     if (y > 0).sum() != (y[box] > 0).sum():
         raise ValueError(f'{case}: tumor labels outside the brain bounding box')
@@ -180,12 +182,14 @@ def load_case(path: str | Path) -> dict:
         return {k: f[k] for k in f.files}
 
 
-def cache_all(task: str | Path, folder: str | Path, cases: list[str] | None = None) -> list[str]:
+def cache_all(task: str | Path, folder: str | Path, cases: list[str] | None = None,
+              read=read_case) -> list[str]:
     '''Preprocess every case into ``folder/<case>.npz``, skipping those already there.
 
     Writes ``folder/subjects.json`` with each case's shape, crop box, label
     counts and number of brain voxels. Prints progress with an estimate of
-    the time left.
+    the time left. ``read`` is passed on to :func:`preprocess`; with another
+    reader, give ``cases`` too, since :func:`case_ids` lists this dataset's.
     '''
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -194,7 +198,7 @@ def cache_all(task: str | Path, folder: str | Path, cases: list[str] | None = No
     print(f'{len(cases) - len(todo)} of {len(cases)} cases already cached; {len(todo)} to do')
     start = time.time()
     for i, case in enumerate(todo):
-        save_case(preprocess(task, case), folder / f'{case}.npz')
+        save_case(preprocess(task, case, read), folder / f'{case}.npz')
         if (i + 1) % 10 == 0 or i + 1 == len(todo):
             print(f'cached {i + 1} of {len(todo)}; {_eta(i + 1, len(todo), start)}', flush=True)
     summary = {}
@@ -271,6 +275,34 @@ def case_groups(cache: str | Path, cases: list[str]) -> list[list[str]]:
     for c in sorted(cases):
         groups.setdefault(root(c), []).append(c)
     return sorted(g for g in groups.values() if len(g) > 1)
+
+
+def pair_report(cache: str | Path, a: str, b: str) -> dict:
+    '''How alike two cached cases are, to check a group from :func:`case_groups`.
+
+    ``channel_corr`` is the Pearson correlation of each channel between the
+    two cases over the voxels that are non-zero in that channel in either
+    case (None if the crops differ in shape). It is 1 for a copy whose
+    intensities were rescaled. ``tumor_dice`` is the Dice coefficient of the
+    two tumor masks (any label > 0), and ``label_agreement`` the fraction of
+    voxels labelled tumor in either case that have the same label in both.
+    '''
+    ca, cb = load_case(Path(cache) / f'{a}.npz'), load_case(Path(cache) / f'{b}.npz')
+    report = {'same_shape': ca['labels'].shape == cb['labels'].shape}
+    if not report['same_shape']:
+        return dict(report, channel_corr=None, tumor_dice=None, label_agreement=None)
+    xa, xb = ca['image'].astype(np.float64), cb['image'].astype(np.float64)
+    corr = []
+    for k in range(xa.shape[-1]):
+        m = (xa[..., k] != 0) | (xb[..., k] != 0)
+        va, vb = xa[..., k][m], xb[..., k][m]
+        corr.append(float(np.corrcoef(va, vb)[0, 1]) if m.sum() > 1 and va.std() > 0 and vb.std() > 0
+                    else None)
+    ta, tb = ca['labels'] > 0, cb['labels'] > 0
+    either = ta | tb
+    dice = 2 * (ta & tb).sum() / (ta.sum() + tb.sum()) if either.any() else 1.0
+    agree = (ca['labels'][either] == cb['labels'][either]).mean() if either.any() else 1.0
+    return dict(report, channel_corr=corr, tumor_dice=float(dice), label_agreement=float(agree))
 
 
 def subject_split(cases: list[str], fractions=(0.7, 0.15, 0.15), seed: int = 12,

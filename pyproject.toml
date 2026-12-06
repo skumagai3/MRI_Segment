@@ -21,6 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 tf = ["tensorflow>=2.16"]
 figures = ["matplotlib>=3.7"]
+brats = ["synapseclient>=4", "openpyxl>=3.1"]
 test = ["pytest>=7"]
 
 [tool.setuptools.packages.find]
