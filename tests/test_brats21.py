@@ -216,3 +216,25 @@ def test_figures(tmp_path, monkeypatch):
     pairs, best = brats21.similar_pairs(brats21.fingerprints(cache, names, n=8), names, 0.99)
     figures.fingerprint_pairs(cache, pairs, best, 0.99, path=tmp_path / 'pairs.png')
     assert all((tmp_path / f).exists() for f in ('subject.png', 'counts.png', 'intensities.png', 'sizes.png', 'pairs.png'))
+
+
+def test_download_token(tmp_path, monkeypatch):
+    '''The token is trimmed, and a refused or missing token raises SynapseLoginError.'''
+    import sys
+    import types
+    seen = []
+
+    class Synapse:
+        def __init__(self, silent=False):
+            pass
+
+        def login(self, authToken):
+            seen.append(authToken)
+            raise RuntimeError('401 Client Error: Invalid access token')
+
+    monkeypatch.setitem(sys.modules, 'synapseclient', types.SimpleNamespace(Synapse=Synapse))
+    with pytest.raises(brats21.SynapseLoginError, match='Personal Access Token'):
+        brats21.download('syn1', tmp_path, '  abc123\n')
+    assert seen == ['abc123']
+    with pytest.raises(brats21.SynapseLoginError, match='No Synapse token'):
+        brats21.download('syn1', tmp_path, ' \n')

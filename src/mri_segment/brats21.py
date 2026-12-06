@@ -76,18 +76,36 @@ def layout(case: str) -> dict:
     raise ValueError(f'{case}: not a BraTS 2021 or BraTS 2023 adult glioma case id')
 
 
+class SynapseLoginError(RuntimeError):
+    '''Synapse refused the access token, or none was given.'''
+
+
+LOGIN_HELP = ('Check the Synapse token: it must be a Personal Access Token (synapse.org, Account '
+              'Settings, Personal Access Tokens; the long string shown once when it is created, not '
+              'its name or an old API key) with View and Download ticked, stored in Colab secrets '
+              'as SYNAPSE_TOKEN with notebook access switched on.')
+
+
 def download(entity: str, folder: str | Path, token: str) -> Path:
     '''Download a Synapse file into ``folder``, unless a file of the same name and size is there.
 
-    ``token`` is a Synapse personal access token. The account must have
-    accepted the data's terms of use on the Synapse site first. The Synapse
-    client prints its own progress.
+    ``token`` is a Synapse personal access token; spaces and line breaks
+    around it are removed. The account must have accepted the data's terms of
+    use on the Synapse site first. A refused token raises
+    :class:`SynapseLoginError`. The Synapse client prints its own progress.
     '''
     import synapseclient
+    token = (token or '').strip()
+    if not token:
+        raise SynapseLoginError('No Synapse token given. ' + LOGIN_HELP)
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     syn = synapseclient.Synapse(silent=True)
-    syn.login(authToken=token)
+    try:
+        syn.login(authToken=token)
+    except Exception as error:
+        raise SynapseLoginError(f'Synapse refused the login ({type(error).__name__}: {error}). '
+                                + LOGIN_HELP) from error
     info = syn.get(entity, downloadFile=False)
     size = int(info._file_handle['contentSize'])
     path = folder / info.name
