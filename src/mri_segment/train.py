@@ -20,8 +20,10 @@ a seed), holding:
 - ``last.keras``, ``ema.npz``, ``state.json``: what a resumed run needs
 - ``tensorboard/``: losses, validation scores and a validation slice per
   epoch, written on local disk and copied here after each epoch
-- ``test_scores.json``: per-label and per-region scores for each test
-  subject, and their mean and median
+- ``test_scores.json``: per-label, per-region and lesion-wise scores for
+  each test subject, and their mean and median
+- ``predictions/test/``: each test subject's predicted labels, and with
+  ``evaluate.save_softmax`` its softmax outputs (see :func:`evaluate_run`)
 
 Running the same config again continues an interrupted run from its last
 completed epoch. Requires TensorFlow.
@@ -38,6 +40,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 import keras
@@ -49,8 +52,9 @@ from deepvoid.losses import DeepSupervisionLoss, DiceSCCE, deep_supervision_weig
 from deepvoid.models import main_output
 
 from .callbacks import ETA, MRIValidation, backfill_tensorboard
-from .metrics import label_scores, region_scores
+from .metrics import IMAGE_VOXELS, label_scores, lesion_wise_scores, region_scores
 from .models import build, load_model
+from .msd import _eta
 from .predict import predict_subject
 from .sampler import CropSampler, fixed_batches, load_subjects, standardize
 
@@ -87,8 +91,12 @@ DEFAULTS = {
         'resume': True,
     },
     'evaluate': {'crop': [128, 128, 128], 'margin': 16, 'batch_size': 2, 'tta': 'none',
-                 'empty': 'brats'},   # values for empty regions, see metrics.py
+                 'empty': 'brats',              # values for empty regions, see metrics.py
+                 'image_voxels': IMAGE_VOXELS,  # voxels of the uncropped image, for specificity
+                 'save_predictions': True,      # labels per subject in <run>/predictions/
+                 'save_softmax': False},        # also the softmax outputs (about 25 MB a subject)
 }
+SAVE_SETTINGS = ('save_predictions', 'save_softmax')   # evaluate settings that don't change scores
 
 
 def load_config(cfg: dict) -> dict:
@@ -209,53 +217,153 @@ def run(config: dict, seed: int | None = None) -> Path:
     return out
 
 
-def evaluate_run(out: str | Path, subjects: str = 'test', **overrides) -> dict:
+def evaluate_run(out: str | Path, subjects: str = 'test', limit: int | None = None,
+                 **overrides) -> dict:
     '''Predict each subject of a split with ``best.keras`` and score it.
 
-    Writes ``<subjects>_scores.json`` with per-label and per-region scores for
-    each subject, and the mean and median of each over subjects. Empty
-    regions are scored by ``evaluate.empty`` (see ``metrics.py``); values
-    still undefined (NaN) are left out of the mean and median, and the number
-    of subjects used is recorded. Keyword arguments override the run's
-    ``evaluate`` settings; results with overrides go to a file with them in
-    its name.
+    Writes ``<subjects>_scores.json`` with per-label, per-region and
+    lesion-wise scores for each subject, and the mean and median of each over
+    subjects. Empty regions are scored by ``evaluate.empty`` (see
+    ``metrics.py``); values still undefined (NaN) are left out of the mean
+    and median, and the number of subjects used is recorded. Keyword
+    arguments override the run's ``evaluate`` settings; results with
+    overrides that change the scores go to files with them in their name.
+    Settings added after a run was trained take their defaults.
+
+    With ``evaluate.save_predictions``, each subject's prediction is saved
+    as ``<run>/predictions/<subjects>/<case>.npz`` (compressed), on the
+    brain's bounding box as the subject is stored (``msd.to_local``):
+
+    - ``labels``: uint8 (X, Y, Z), the class with the largest softmax output;
+    - ``softmax``: float16 (X, Y, Z, 4), with ``evaluate.save_softmax``; the
+      network's softmax outputs, in the order of ``metrics.CLASS_NAMES``.
+      With test-time augmentation they are the mean over the augmentations.
+
+    The settings used are saved next to them in ``settings.json``. A subject
+    that already has a saved prediction (with softmax outputs if they are
+    asked for) is not predicted again, so an interrupted evaluation resumes.
+    :func:`rescore_run` scores saved predictions without the model.
+
+    ``limit`` predicts only the first ``limit`` subjects, to time a run
+    before a long one; their predictions are saved but no scores file is
+    written.
     '''
     out = Path(out)
     cfg = json.loads((out / 'config.json').read_text())
-    unknown = set(overrides) - set(cfg['evaluate'])
-    if unknown:
-        raise KeyError(f'unknown evaluate settings {sorted(unknown)}')
-    ev = {**cfg['evaluate'], **overrides}
+    ev, suffix = _evaluate_settings(cfg, overrides)
     split = read_split(cfg['data']['split'])
-    model = main_output(load_model(out / 'best.keras'))
+    cases = split[subjects][:limit] if limit else split[subjects]
+    folder = out / 'predictions' / f'{subjects}{suffix}'
+    if ev['save_predictions'] or ev['save_softmax']:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'settings.json').write_text(json.dumps(ev, indent=1))
+    model = None
     per_subject = {}
-    for i, s in enumerate(load_subjects(cfg['data']['local'], split[subjects])):
-        x = standardize(np.asarray(s.image), s.mean, s.std)
-        p = predict_subject(model.predict_on_batch, x, crop=ev['crop'], margin=ev['margin'],
-                            batch_size=ev['batch_size'], tta=ev['tta'],
-                            divisor=2 ** (cfg['model']['depth'] - 1))
-        pred, truth = p.argmax(-1).astype(np.uint8), np.asarray(s.labels)
-        per_subject[s.case] = {'labels': label_scores(pred, truth, empty=ev['empty']),
-                               'regions': region_scores(pred, truth, empty=ev['empty'])}
-        print(f"{i + 1} of {len(split[subjects])}: {s.case} region Dice "
-              + ', '.join(f"{r} {v['dice']:.3g}" for r, v in per_subject[s.case]['regions'].items()),
-              flush=True)
+    start = time.time()
+    for i, s in enumerate(load_subjects(cfg['data']['local'], cases)):
+        pred = _saved_labels(folder / f'{s.case}.npz', ev['save_softmax'])
+        if pred is None:
+            if model is None:
+                model = main_output(load_model(out / 'best.keras'))
+            x = standardize(np.asarray(s.image), s.mean, s.std)
+            p = predict_subject(model.predict_on_batch, x, crop=ev['crop'], margin=ev['margin'],
+                                batch_size=ev['batch_size'], tta=ev['tta'],
+                                divisor=2 ** (cfg['model']['depth'] - 1))
+            pred = p.argmax(-1).astype(np.uint8)
+            if ev['save_predictions'] or ev['save_softmax']:
+                arrays = {'labels': pred}
+                if ev['save_softmax']:
+                    arrays['softmax'] = p.astype(np.float16)
+                np.savez_compressed(folder / f'{s.case}.npz', **arrays)
+        per_subject[s.case] = _score_subject(pred, np.asarray(s.labels), ev)
+        print(f"{i + 1} of {len(cases)}: {s.case} region Dice "
+              + ', '.join(f"{r} {v['dice']:.3g}" for r, v in per_subject[s.case]['regions'].items())
+              + f'; {_eta(i + 1, len(cases), start)}', flush=True)
     result = {'settings': ev, 'summary': summarize(per_subject), 'subjects': per_subject}
-    suffix = ''.join(f'_{k}{v}' for k, v in sorted(overrides.items()) if not isinstance(v, list))
+    if not limit:
+        (out / f'{subjects}_scores{suffix}.json').write_text(json.dumps(result, indent=1))
+    return result
+
+
+def rescore_run(out: str | Path, subjects: str = 'test', **overrides) -> dict:
+    '''Score the predictions saved by :func:`evaluate_run` again, without the model.
+
+    Uses the current ``metrics.py``, so scores added later can be computed
+    for old runs on the CPU. The overrides pick the saved predictions as in
+    :func:`evaluate_run` (only ``empty`` and ``image_voxels`` can differ from
+    the settings they were saved with). Writes ``<subjects>_scores.json``
+    as :func:`evaluate_run` does. Raises if any subject has no saved
+    prediction.
+    '''
+    out = Path(out)
+    cfg = json.loads((out / 'config.json').read_text())
+    ev, suffix = _evaluate_settings(cfg, overrides)
+    folder = out / 'predictions' / f'{subjects}{suffix}'
+    cases = read_split(cfg['data']['split'])[subjects]
+    missing = [c for c in cases if not (folder / f'{c}.npz').exists()]
+    if missing:
+        raise FileNotFoundError(f'{len(missing)} of {len(cases)} subjects have no saved '
+                                f'prediction in {folder}, e.g. {missing[:3]}; run evaluate_run')
+    per_subject = {}
+    start = time.time()
+    for i, s in enumerate(load_subjects(cfg['data']['local'], cases)):
+        pred = _saved_labels(folder / f'{s.case}.npz', False)
+        per_subject[s.case] = _score_subject(pred, np.asarray(s.labels), ev)
+        if (i + 1) % 10 == 0 or i + 1 == len(cases):
+            print(f'rescored {i + 1} of {len(cases)}; {_eta(i + 1, len(cases), start)}', flush=True)
+    result = {'settings': ev, 'summary': summarize(per_subject), 'subjects': per_subject}
     (out / f'{subjects}_scores{suffix}.json').write_text(json.dumps(result, indent=1))
     return result
 
 
+def _evaluate_settings(cfg: dict, overrides: dict) -> tuple[dict, str]:
+    '''A run's evaluate settings with defaults and overrides, and the file name suffix.'''
+    ev = {**DEFAULTS['evaluate'], **cfg['evaluate']}
+    unknown = set(overrides) - set(ev)
+    if unknown:
+        raise KeyError(f'unknown evaluate settings {sorted(unknown)}')
+    ev.update(overrides)
+    suffix = ''.join(f'_{k}{v}' for k, v in sorted(overrides.items())
+                     if not isinstance(v, list) and k not in SAVE_SETTINGS)
+    return ev, suffix
+
+
+def _saved_labels(path: Path, need_softmax: bool) -> np.ndarray | None:
+    '''Saved labels of a subject, or None if missing (or without the softmax outputs needed).'''
+    if not path.exists():
+        return None
+    with np.load(path) as f:
+        if need_softmax and 'softmax' not in f:
+            return None
+        return f['labels']
+
+
+def _score_subject(pred: np.ndarray, truth: np.ndarray, ev: dict) -> dict:
+    return {'labels': label_scores(pred, truth, empty=ev['empty']),
+            'regions': region_scores(pred, truth, empty=ev['empty'],
+                                     image_voxels=ev['image_voxels']),
+            'lesion_wise': lesion_wise_scores(pred, truth)}
+
+
 def summarize(per_subject: dict) -> dict:
-    '''Mean, median and count (non-NaN values) over subjects of each score.'''
+    '''Mean, median and count (non-NaN values) over subjects of each score.
+
+    Lesion-wise scores (an auxiliary metric) are summarized under
+    ``lesion_wise`` when present.
+    '''
     rows = list(per_subject.values())
     out = {'labels': {}, 'regions': {}}
     keys = [k for k, v in rows[0]['labels'].items() if isinstance(v, float)]
     for k in keys:
         out['labels'][k] = _stats([r['labels'][k] for r in rows])
-    for region, scores in rows[0]['regions'].items():
-        out['regions'][region] = {k: _stats([r['regions'][region][k] for r in rows])
-                                  for k, v in scores.items() if isinstance(v, float)}
+    for group, types in (('regions', float), ('lesion_wise', (int, float))):
+        if group not in rows[0]:
+            continue
+        out[group] = {}
+        for region, scores in rows[0][group].items():
+            out[group][region] = {k: _stats([r[group][region][k] for r in rows])
+                                  for k, v in scores.items()
+                                  if isinstance(v, types) and not isinstance(v, bool)}
     return out
 
 

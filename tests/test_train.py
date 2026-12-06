@@ -49,8 +49,26 @@ def test_tiny_run_end_to_end(local, tmp_path):
     scores = json.loads((out / 'test_scores.json').read_text())
     assert set(scores['subjects']) == {'S2', 'S3'}
     assert scores['summary']['regions']['ET']['hd95']['n'] <= 2
+    assert scores['summary']['regions']['WT']['hd95_legacy']['n'] == 2
+    assert 'lesion_wise' in scores['summary']
+    with np.load(out / 'predictions' / 'test' / 'S2.npz') as f:
+        assert f['labels'].dtype == np.uint8 and 'softmax' not in f
     out2 = train.run(cfg, seed=1)          # finished run: resumes, trains nothing, rescored
     assert out2 == out
+    # rescoring from the saved predictions gives the same scores without the model
+    (out / 'best.keras').rename(out / 'moved.keras')
+    again = train.rescore_run(out)
+    assert json.dumps(again['subjects']) == json.dumps(scores['subjects'])
+    (out / 'moved.keras').rename(out / 'best.keras')
+    # softmax outputs: labels saved without them are predicted again
+    s = train.evaluate_run(out, limit=1, save_softmax=True)
+    assert list(s['subjects']) == ['S2']
+    with np.load(out / 'predictions' / 'test' / 'S2.npz') as f:
+        assert f['softmax'].dtype == np.float16 and f['softmax'].shape == f['labels'].shape + (4,)
+        # labels are the argmax of the float32 outputs; float16 rounding can only tie them
+        q = f['softmax'].astype(np.float32)
+        chosen = np.take_along_axis(q, f['labels'][..., None].astype(int), -1)[..., 0]
+        assert np.all(q.max(-1) - chosen <= 1e-3)
     events = _events(out / 'tensorboard' / 'validation')
     assert {('epoch_mean_region_dice', 0), ('epoch_mean_region_dice', 1)} <= events
     assert ('validation slice: FLAIR, truth, prediction', 1) in events

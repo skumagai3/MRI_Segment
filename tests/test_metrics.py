@@ -67,3 +67,71 @@ def test_pooled_region_dice():
     d = metrics.mean_region_dice({'WT': 5, 'TC': 0, 'ET': 1}, {'WT': 5, 'TC': 0, 'ET': 0},
                                  {'WT': 0, 'TC': 0, 'ET': 1})
     assert np.isclose(d['WT'], 10 / 15) and d['TC'] == 0.0 and np.isclose(d['ET'], 2 / 3)
+
+
+def test_hd95_versions_on_shifted_cube():
+    a = cube((30, 30, 30), (5, 5, 5), (15, 15, 15)).astype(bool)
+    b = cube((30, 30, 30), (8, 5, 5), (18, 15, 15)).astype(bool)
+    # every surface point of one cube is within 3 mm of the other's surface
+    assert np.isclose(metrics.hd95_legacy(b, a), 3.0)
+    assert metrics.hd95_pooled(a, b) <= metrics.hd95(a, b)
+    assert metrics.hd95_legacy(a, a) == 0.0
+
+
+def test_hd95_legacy_is_surface_distance():
+    from surface_distance import compute_robust_hausdorff, compute_surface_distances
+    from scipy import ndimage
+    rng = np.random.default_rng(0)
+    t = ndimage.gaussian_filter(rng.normal(size=(40, 40, 40)), 3) > 0.02
+    p = ndimage.gaussian_filter(rng.normal(size=(40, 40, 40)), 3) > 0.02
+    want = compute_robust_hausdorff(compute_surface_distances(t, p, (1.0, 2.0, 1.0)), 95)
+    assert metrics.hd95_legacy(p, t, (1.0, 2.0, 1.0)) == want
+
+
+def test_legacy_empty_rules():
+    truth = cube((20, 20, 20), (5, 5, 5), (15, 15, 15), 1)       # no ET
+    pred = truth.copy()
+    pred[2:4, 2:4, 2:4] = 3                                      # false-positive ET
+    s = metrics.region_scores(pred, truth)['ET']
+    assert s['hd95_legacy'] == metrics.LEGACY_MAX_HD95 and s['sensitivity'] == 0.0
+    assert np.isnan(s['hd95_pooled'])
+    s = metrics.region_scores(truth, truth)['ET']               # empty in both
+    assert s['hd95_legacy'] == 0.0 and s['sensitivity'] == 1.0
+    s = metrics.region_scores(np.zeros_like(truth), truth)['WT']   # missed entirely
+    assert s['hd95_legacy'] == metrics.LEGACY_MAX_HD95 and s['dice'] == 0.0
+    assert np.isnan(metrics.region_scores(np.zeros_like(truth), truth, empty='none')['WT']['hd95_legacy'])
+
+
+def test_specificity_counts_the_whole_image():
+    truth = cube((20, 20, 20), (5, 5, 5), (15, 15, 15), 1)
+    pred = cube((20, 20, 20), (5, 5, 5), (15, 15, 16), 1)        # 100 false-positive voxels
+    s = metrics.region_scores(pred, truth)['WT']
+    assert np.isclose(s['specificity'], (8000 - 1100) / (8000 - 1000))
+    s = metrics.region_scores(pred, truth, image_voxels=100000)['WT']
+    assert np.isclose(s['specificity'], (100000 - 1100) / (100000 - 1000))
+    assert np.isclose(s['sensitivity'], 1.0)
+
+
+def test_lesion_wise_by_hand():
+    truth = np.zeros((40, 40, 40), np.uint8)
+    truth[5:10, 5:10, 5:10] = 3          # lesion 1, 125 voxels, found exactly
+    truth[25:30, 25:30, 25:30] = 3       # lesion 2, 125 voxels, missed
+    truth[5:7, 30:32, 30:32] = 3         # 8 voxels: below 50, left out
+    pred = np.zeros_like(truth)
+    pred[5:10, 5:10, 5:10] = 3
+    pred[30:33, 2:5, 2:5] = 3            # false positive, far from every lesion
+    s = metrics.lesion_wise_scores(pred, truth)['ET']
+    assert (s['lesions'], s['detected'], s['missed'], s['false_positives']) == (2, 1, 1, 1)
+    assert np.isclose(s['dice'], (1 + 0 + 0) / 3)
+    assert np.isclose(s['hd95'], (0 + 374 + 374) / 3)
+
+
+def test_lesion_wise_merges_nearby_fragments_and_empty_case():
+    truth = np.zeros((30, 30, 30), np.uint8)
+    truth[5:10, 5:10, 5:10] = 3
+    truth[12:17, 5:10, 5:10] = 3         # 2 voxels apart: merged with the first by dilation
+    s = metrics.lesion_wise_scores(truth, truth)['ET']
+    assert s['lesions'] == 1 and s['dice'] == 1.0 and s['hd95'] == 0.0
+    empty = np.zeros_like(truth)
+    s = metrics.lesion_wise_scores(empty, empty)['ET']
+    assert s['dice'] == 1.0 and s['hd95'] == 0.0 and s['lesions'] == 0

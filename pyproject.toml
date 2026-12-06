@@ -15,6 +15,7 @@ dependencies = [
     "scipy>=1.10",
     "pyyaml>=6",
     "tensorboard>=2.16",
+    "surface-distance @ git+https://github.com/google-deepmind/surface-distance@1f805cea446805e559badc80dd27f34175e4173d",
     "deepvoid @ git+https://github.com/skumagai3/deepvoid@7720cd6ae4fc9a6d36d2b2f4f4d37200482fec26",
 ]
 
