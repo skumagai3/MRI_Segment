@@ -159,17 +159,24 @@ def test_evaluate_run_softmax_from_saved_predictions(local, tmp_path):
         'data': {'local': str(local), 'split': str(split)}, 'model': {'depth': 3},
         'evaluate': {'crop': [16, 16, 16], 'margin': 4, 'batch_size': 2, 'tta': 'none'}}))
     (out / 'predictions' / 'test' / 'settings.json').write_text(json.dumps({'tta': 'none'}))
+    saved_labels = {}
     for s in load_subjects(local, cases):
         onehot = np.eye(4, dtype=np.float16)[np.asarray(s.labels)]
         soft = (0.9 * onehot + 0.025).astype(np.float16)
-        np.savez_compressed(out / 'predictions' / 'test' / f'{s.case}.npz',
-                            labels=np.asarray(s.labels), softmax=soft)
+        soft[0, 0, 0] = [0.5, 0.5, 0, 0]   # a tie in float16: the saved labels decide
+        labels = np.asarray(s.labels).copy()
+        labels[0, 0, 0] = 1
+        saved_labels[s.case] = labels
+        np.savez_compressed(out / 'predictions' / 'test' / f'{s.case}.npz', labels=labels, softmax=soft)
     res = unc.evaluate_run(out, 'softmax', save_maps=[cases[0]])
     assert set(res['subjects']) == set(cases)
     for c in cases:
         assert res['subjects'][c]['source'] == 'saved softmax'
-        assert res['subjects'][c]['regions']['WT']['dice'] == 1
-    assert (out / 'uncertainty_maps' / 'softmax' / f'{cases[0]}.npz').exists()
+        wt = np.isin(np.asarray(load_subjects(local, [c])[0].labels), (1, 2, 3))
+        expected = 2 * (wt & (saved_labels[c] > 0)).sum() / (wt.sum() + (saved_labels[c] > 0).sum())
+        assert res['subjects'][c]['regions']['WT']['dice'] == pytest.approx(expected)
+    with np.load(out / 'uncertainty_maps' / 'softmax' / f'{cases[0]}.npz') as z:
+        np.testing.assert_array_equal(z['labels'], saved_labels[cases[0]])
     assert (out / 'test_uncertainty_softmax.json').exists()
     # A second call finds everything done.
     again = unc.evaluate_run(out, 'softmax')

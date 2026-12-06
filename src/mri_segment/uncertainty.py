@@ -275,9 +275,12 @@ def qubrats_scores(labels_truth: np.ndarray, labels_pred: np.ndarray, u_by_regio
 # Scoring a run ----------------------------------------------------------------------
 
 def subject_result(m: dict, truth: np.ndarray, brain: np.ndarray, regions: dict = REGIONS,
-                   bins: int = 20) -> dict:
-    '''Everything kept for one subject, from ``measures`` and the reference labels.'''
-    pred = m['mean'].argmax(-1).astype(np.uint8)
+                   bins: int = 20, pred: np.ndarray | None = None) -> dict:
+    '''Everything kept for one subject, from ``measures`` and the reference labels.
+
+    The segmentation is ``pred`` if given, otherwise the argmax of the mean.
+    '''
+    pred = m['mean'].argmax(-1).astype(np.uint8) if pred is None else np.asarray(pred, np.uint8)
     u = {r: qubrats_map(m['regions'][r]['predictive']) for r in regions}
     qb = qubrats_scores(truth, pred, u, brain, regions)
     out = {'members': m['members'], 'regions': {}}
@@ -322,8 +325,13 @@ def summarize(per_subject: dict, regions: dict = REGIONS) -> dict:
     return out
 
 
-def _saved_softmax(out: Path, subjects: str, case: str) -> np.ndarray | None:
-    '''Softmax outputs saved by the rescoring (a single pass), if there.'''
+def _saved_softmax(out: Path, subjects: str, case: str) -> tuple[np.ndarray, np.ndarray] | None:
+    '''Softmax outputs and labels saved by the rescoring (a single pass), if there.
+
+    The saved labels are the argmax of the float32 outputs, before these were
+    stored as float16, so they are used as the segmentation: the argmax of the
+    float16 values can differ where two classes are within its rounding.
+    '''
     folder = out / 'predictions' / subjects
     f, settings = folder / f'{case}.npz', folder / 'settings.json'
     if not f.exists() or not settings.exists():
@@ -331,7 +339,9 @@ def _saved_softmax(out: Path, subjects: str, case: str) -> np.ndarray | None:
     if json.loads(settings.read_text()).get('tta', 'none') != 'none':
         return None
     with np.load(f) as z:
-        return np.asarray(z['softmax'], np.float32) if 'softmax' in z.files else None
+        if 'softmax' not in z.files or 'labels' not in z.files:
+            return None
+        return np.asarray(z['softmax'], np.float32), np.asarray(z['labels'], np.uint8)
 
 
 def evaluate_run(out: str | Path, method: str = 'flips', subjects: str = 'test',
@@ -342,7 +352,8 @@ def evaluate_run(out: str | Path, method: str = 'flips', subjects: str = 'test',
     method:
         ``'softmax'``: one plain pass (T = 1, so I = 0 and E = H). Read from
         ``<run>/predictions/<subjects>/<case>.npz`` when the rescoring saved
-        softmax outputs there with ``tta='none'``, otherwise predicted.
+        softmax outputs there with ``tta='none'``, otherwise predicted. With
+        saved outputs, the segmentation is the saved labels.
         ``'flips'``: the 8 axis flips as members; the segmentation is the
         argmax of their mean, as with ``evaluate.tta = 'flips'``.
     cases:
@@ -372,7 +383,8 @@ def evaluate_run(out: str | Path, method: str = 'flips', subjects: str = 'test',
     result = json.loads(path.read_text()) if path.exists() else {'subjects': {}}
     result['settings'] = {'method': method, 'subjects': subjects, 'bins': bins,
                           'crop': ev['crop'], 'margin': ev['margin'],
-                          'segmentation': 'argmax of the mean over members'}
+                          'segmentation': 'saved labels where read from saved predictions, '
+                                          'otherwise the argmax of the mean over members'}
     done = result['subjects']
     todo = [c for c in todo_cases if c not in done]
     print(f'{len(todo_cases) - len(todo)} of {len(todo_cases)} subjects already done; {len(todo)} to do')
@@ -384,7 +396,7 @@ def evaluate_run(out: str | Path, method: str = 'flips', subjects: str = 'test',
         brain = (image != 0).any(-1)
         saved = _saved_softmax(out, subjects, s.case) if method == 'softmax' else None
         if saved is not None:
-            m = measures([saved])
+            m = measures([saved[0]])
         else:
             if model is None:
                 from deepvoid.models import main_output
@@ -394,12 +406,13 @@ def evaluate_run(out: str | Path, method: str = 'flips', subjects: str = 'test',
             members = [model.predict_on_batch] if method == 'softmax' else flip_members(model.predict_on_batch)
             m = predict_members(members, x, crop=ev['crop'], margin=ev['margin'],
                                 batch_size=ev['batch_size'], divisor=2 ** (cfg['model']['depth'] - 1))
-        done[s.case] = subject_result(m, truth, brain, bins=bins)
+        pred = saved[1] if saved is not None else m['mean'].argmax(-1).astype(np.uint8)
+        done[s.case] = subject_result(m, truth, brain, bins=bins, pred=pred)
         done[s.case]['source'] = 'saved softmax' if saved is not None else 'predicted'
         if s.case in save_maps:
             folder = out / 'uncertainty_maps' / (name or method)
             folder.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(folder / f'{s.case}.npz', labels=m['mean'].argmax(-1).astype(np.uint8),
+            np.savez_compressed(folder / f'{s.case}.npz', labels=pred,
                                 **{f'u_{r}': qubrats_map(v['predictive']).astype(np.float16)
                                    for r, v in m['regions'].items()},
                                 **{f'mi_{r}': v['mutual_information'].astype(np.float16)
