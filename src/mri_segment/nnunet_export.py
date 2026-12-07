@@ -62,33 +62,91 @@ def dataset_json(n_cases: int) -> dict:
             'release': 'BraTS 2023 adult glioma training data, cached by notebook 04'}
 
 
-def export_dataset(cache: str | Path, raw_root: str | Path, cases: list[str]) -> Path:
+def _export_case(cache: Path, images: Path, labels: Path, case: str) -> str:
+    import nibabel as nib
+    c = msd.load_case(cache / f'{case}.npz')
+    x, y = uncrop(c)
+    for k in range(x.shape[-1]):
+        nib.save(nib.Nifti1Image(x[..., k], c['affine']), images / f'{case}_{k:04d}.nii.gz')
+    # the label file last, so a case interrupted halfway is redone
+    nib.save(nib.Nifti1Image(y, c['affine']), labels / f'{case}.nii.gz')
+    return case
+
+
+def export_dataset(cache: str | Path, raw_root: str | Path, cases: list[str], workers: int = 1) -> Path:
     '''Write the cached cases in nnU-Net's raw format under ``raw_root/DATASET_NAME``.
 
     Images go to ``imagesTr/<case>_000k.nii.gz``, one file per channel in the
     order of ``brats21.CHANNELS``, and labels to ``labelsTr/<case>.nii.gz``,
     with each case's original affine. Cases already written are skipped.
-    Prints progress with an estimate of the time left.
+    With ``workers`` > 1 the cases are written by that many processes at
+    once. Prints progress with an estimate of the time left.
     '''
-    import nibabel as nib
+    from concurrent.futures import ProcessPoolExecutor, as_completed
     out = Path(raw_root) / DATASET_NAME
     images, labels = out / 'imagesTr', out / 'labelsTr'
     images.mkdir(parents=True, exist_ok=True)
     labels.mkdir(parents=True, exist_ok=True)
     todo = [c for c in cases if not (labels / f'{c}.nii.gz').exists()]
-    print(f'{len(cases) - len(todo)} of {len(cases)} cases already exported; {len(todo)} to do')
+    print(f'{len(cases) - len(todo)} of {len(cases)} cases already exported; {len(todo)} to do'
+          + (f', {workers} at a time' if workers > 1 and todo else ''))
     start = time.time()
-    for i, case in enumerate(todo):
-        c = msd.load_case(Path(cache) / f'{case}.npz')
-        x, y = uncrop(c)
-        for k in range(x.shape[-1]):
-            nib.save(nib.Nifti1Image(x[..., k], c['affine']), images / f'{case}_{k:04d}.nii.gz')
-        # the label file last, so a case interrupted halfway is redone
-        nib.save(nib.Nifti1Image(y, c['affine']), labels / f'{case}.nii.gz')
-        if (i + 1) % 25 == 0 or i + 1 == len(todo):
-            print(f'exported {i + 1} of {len(todo)}; {_eta(i + 1, len(todo), start)}', flush=True)
+
+    def report(i):
+        if i % 25 == 0 or i == len(todo):
+            print(f'exported {i} of {len(todo)}; {_eta(i, len(todo), start)}', flush=True)
+
+    if workers > 1 and len(todo) > 1:
+        with ProcessPoolExecutor(workers) as pool:
+            jobs = [pool.submit(_export_case, Path(cache), images, labels, c) for c in todo]
+            for i, job in enumerate(as_completed(jobs), 1):
+                job.result()
+                report(i)
+    else:
+        for i, case in enumerate(todo, 1):
+            _export_case(Path(cache), images, labels, case)
+            report(i)
     (out / 'dataset.json').write_text(json.dumps(dataset_json(len(cases)), indent=1))
     return out
+
+
+def preprocessed_cases(folder: str | Path) -> list[str]:
+    '''Case ids in an nnU-Net preprocessed data folder (one ``<case>.pkl`` per case).'''
+    folder = Path(folder)
+    return sorted(p.stem for p in folder.glob('*.pkl')) if folder.exists() else []
+
+
+def folder_size(folder: str | Path) -> float:
+    '''Total size of the files under ``folder``, in GB (10^9 bytes).'''
+    return sum(p.stat().st_size for p in Path(folder).rglob('*') if p.is_file()) / 1e9
+
+
+def smoke_subset(preprocessed_root: str | Path, out_root: str | Path, train: list[str], val: list[str],
+                 data_folder: str = 'nnUNetPlans_3d_fullres') -> Path:
+    '''A copy of part of the preprocessed dataset, for timing a few epochs.
+
+    Copies the top-level files of ``preprocessed_root/DATASET_NAME`` (plans,
+    dataset.json, fingerprint) and the preprocessed files of the cases in
+    ``train`` and ``val`` to ``out_root/DATASET_NAME``, and writes a
+    ``splits_final.json`` with one fold of those cases. The full dataset and
+    its split file are not touched.
+    '''
+    import shutil
+    src = Path(preprocessed_root) / DATASET_NAME
+    dst = Path(out_root) / DATASET_NAME
+    (dst / data_folder).mkdir(parents=True, exist_ok=True)
+    for p in src.iterdir():
+        if p.is_file() and p.name != 'splits_final.json':
+            shutil.copy(p, dst / p.name)
+    for case in train + val:
+        for p in (src / data_folder).glob(f'{case}[._]*'):
+            if p.name.split('.')[0] in (case, f'{case}_seg'):
+                shutil.copy(p, dst / data_folder / p.name)
+    missing = sorted(set(train + val) - set(preprocessed_cases(dst / data_folder)))
+    if missing:
+        raise ValueError(f'{len(missing)} cases are not in {src / data_folder}, e.g. {missing[:3]}')
+    (dst / 'splits_final.json').write_text(json.dumps([{'train': train, 'val': val}], indent=1))
+    return dst
 
 
 def write_splits(folds_path: str | Path, preprocessed_root: str | Path) -> Path:
@@ -103,8 +161,7 @@ def write_splits(folds_path: str | Path, preprocessed_root: str | Path) -> Path:
     folder = Path(preprocessed_root) / DATASET_NAME
     data = folder / 'nnUNetPlans_3d_fullres'
     if data.exists():
-        found = {p.name.split('.')[0] for p in data.iterdir()
-                 if p.suffix in ('.npz', '.b2nd') and not p.name.endswith('_seg.b2nd')}
+        found = set(preprocessed_cases(data))
         ours = set(splits[0]['train']) | set(splits[0]['val'])
         if found != ours:
             raise ValueError(f'{len(found ^ ours)} case ids differ between the folds and {data}, '

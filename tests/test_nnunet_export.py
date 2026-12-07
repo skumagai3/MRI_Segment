@@ -41,6 +41,39 @@ def test_export(cache, tmp_path):
     assert nx.export_dataset(cache, tmp_path / 'raw', cases()) == out      # skips what is there
 
 
+def test_export_parallel(cache, tmp_path):
+    serial = nx.export_dataset(cache, tmp_path / 'serial', cases())
+    parallel = nx.export_dataset(cache, tmp_path / 'parallel', cases(), workers=2)
+    for name in ('BraTS2021_00003.nii.gz', 'BraTS2021_00005.nii.gz'):
+        a = np.asarray(nib.load(serial / 'labelsTr' / name).dataobj)
+        b = np.asarray(nib.load(parallel / 'labelsTr' / name).dataobj)
+        assert np.array_equal(a, b)
+    assert len(list((parallel / 'imagesTr').glob('*.nii.gz'))) == 4 * len(cases())
+
+
+def test_smoke_subset(tmp_path):
+    full = tmp_path / 'pre' / nx.DATASET_NAME
+    data = full / 'nnUNetPlans_3d_fullres'
+    data.mkdir(parents=True)
+    for name in ('nnUNetPlans.json', 'dataset.json', 'dataset_fingerprint.json'):
+        (full / name).write_text('{}')
+    (full / 'splits_final.json').write_text('[]')
+    ids = ['BraTS-GLI-00097-000', 'BraTS-GLI-00097-001', 'BraTS-GLI-00098-000']
+    for c in ids:
+        for suffix in ('.b2nd', '_seg.b2nd', '.pkl'):
+            (data / f'{c}{suffix}').write_text(c)
+    assert nx.preprocessed_cases(data) == ids
+    out = nx.smoke_subset(tmp_path / 'pre', tmp_path / 'smoke', ['BraTS-GLI-00097-000'], ['BraTS-GLI-00098-000'])
+    assert sorted(p.name for p in (out / 'nnUNetPlans_3d_fullres').iterdir()) == sorted(
+        f'{c}{s}' for c in ('BraTS-GLI-00097-000', 'BraTS-GLI-00098-000') for s in ('.b2nd', '_seg.b2nd', '.pkl'))
+    assert json.loads((out / 'splits_final.json').read_text()) == [
+        {'train': ['BraTS-GLI-00097-000'], 'val': ['BraTS-GLI-00098-000']}]
+    assert (out / 'nnUNetPlans.json').exists() and json.loads((full / 'splits_final.json').read_text()) == []
+    assert nx.folder_size(out) > 0
+    with pytest.raises(ValueError, match='not in'):
+        nx.smoke_subset(tmp_path / 'pre', tmp_path / 'smoke2', ['BraTS-GLI-00099-000'], [])
+
+
 def test_splits(cache, tmp_path):
     brats21.save_folds(cache / 'folds.json', cases())
     pre = tmp_path / 'pre'
@@ -55,6 +88,7 @@ def test_splits(cache, tmp_path):
     assert splits == [{'train': f['train'], 'val': f['val']} for f in msd.nnunet_folds(cases())]
     assert nx.write_splits(cache / 'folds.json', pre) == path
     (data / 'BraTS2021_00099.b2nd').touch()
+    (data / 'BraTS2021_00099.pkl').touch()
     with pytest.raises(ValueError, match='differ'):
         nx.write_splits(cache / 'folds.json', pre)
 
