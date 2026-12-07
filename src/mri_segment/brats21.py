@@ -289,22 +289,71 @@ def similar_pairs(prints: np.ndarray, cases: list[str], threshold: float) -> tup
     return pairs, best
 
 
-def save_folds(path: str | Path, cases: list[str]) -> list[dict]:
+def ids_2021(header: list[str], rows: list[list], cases: list[str]) -> dict[str, str]:
+    '''BraTS 2021 id of each case, from the mapping read by :func:`read_mapping`.
+
+    The mapping has a column ``BraTS2023`` (the case ids of this release) and
+    a column ``BraTS2021``. A case missing from it, or without a 2021 id, is
+    an error.
+    '''
+    names = [str(h).strip() for h in header]
+    new, old = names.index('BraTS2023'), names.index('BraTS2021')
+    mapping = {str(r[new]).strip(): str(r[old]).strip() for r in rows
+               if len(r) > max(new, old) and r[new] is not None and r[old] is not None}
+    missing = [c for c in cases if not mapping.get(c, '').startswith('BraTS2021_')]
+    if missing:
+        raise ValueError(f'{len(missing)} cases have no BraTS 2021 id in the mapping, e.g. {missing[:3]}')
+    return {c: mapping[c] for c in cases}
+
+
+def patient(case: str) -> str:
+    '''The patient part of a BraTS 2023 case id: ``BraTS-GLI-00097-001`` -> ``00097``.
+
+    The last part of the id numbers the scans of that patient (``000``,
+    ``001``). That is how the ids read; the challenge pages read for this
+    project do not state it.
+    '''
+    return case.split('-')[2]
+
+
+def save_folds(path: str | Path, cases: list[str], sort_by: dict[str, str] | None = None) -> list[dict]:
     '''Write nnU-Net's default 5 folds of ``cases`` (:func:`mri_segment.msd.nnunet_folds`) to ``path``.
 
+    nnU-Net sorts the case ids before shuffling, so the folds depend on the
+    names. With ``sort_by`` (e.g. :func:`ids_2021`), the folds are made on
+    those names, as nnU-Net would make them on a copy of the data named that
+    way, and saved under the names of ``cases``.
+
     If the file is already there, it is checked against the folds instead,
-    and a difference is an error: runs may already use the saved folds.
+    and a difference is an error: runs may already use the saved folds. The
+    one exception is a file made with other sort names (its ``sorted_by``
+    differs), which is renamed ``folds_sorted_by_<name>.json`` and kept.
     '''
     path = Path(path)
-    folds = msd.nnunet_folds(cases)
+    sorted_by = 'BraTS2021 id' if sort_by is not None else 'case id'
+    if sort_by is not None:
+        back = {sort_by[c]: c for c in cases}
+        if len(back) != len(cases):
+            raise ValueError('two cases have the same sort name')
+        folds = [{part: sorted(back[k] for k in f[part]) for part in ('train', 'val')}
+                 for f in msd.nnunet_folds(list(back))]
+    else:
+        folds = msd.nnunet_folds(cases)
     record = {'method': "nnU-Net's default 5-fold cross-validation (by case): case ids sorted, "
                         'KFold(n_splits=5, shuffle=True, random_state=12345)',
+              'sorted_by': sorted_by,
               'folds': folds}
     if path.exists():
         saved = json.loads(path.read_text())
-        if saved['folds'] != folds:
+        old = saved.get('sorted_by', 'case id')
+        if old != sorted_by:
+            moved = path.with_name(f'{path.stem}_sorted_by_{old.replace(" ", "_")}{path.suffix}')
+            path.rename(moved)
+            print(f'{path.name} held folds sorted by {old}; kept as {moved.name}')
+        elif saved['folds'] != folds:
             raise ValueError(f'{path} holds different folds; runs may use them, so it is not replaced')
-        print(f'{path} already holds these folds')
-        return saved['folds']
+        else:
+            print(f'{path} already holds these folds')
+            return saved['folds']
     path.write_text(json.dumps(record, indent=1))
     return folds

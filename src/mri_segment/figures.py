@@ -186,8 +186,8 @@ def fingerprint_pairs(cache: str | Path, pairs: list, best: np.ndarray, threshol
     the ``n_show`` most similar pairs, to judge by eye whether they are the same scan.
     '''
     show = pairs[:n_show]
-    fig = plt.figure(figsize=(6 + 4 * max(len(show), 1), 8))
-    grid = fig.add_gridspec(2, 1 + max(len(show), 1), width_ratios=[1.5] + [1] * max(len(show), 1))
+    fig = plt.figure(figsize=(6 + 4 * len(show), 8))
+    grid = fig.add_gridspec(2, 1 + len(show), width_ratios=[1.5] + [1] * len(show))
     ax = fig.add_subplot(grid[:, 0])
     ax.hist(best, bins=np.linspace(min(best.min(), threshold) - 0.01, max(1.0, best.max()) + 1e-6, 61), color='0.5',
             label='cases')
@@ -207,6 +207,7 @@ def fingerprint_pairs(cache: str | Path, pairs: list, best: np.ndarray, threshol
             sub.set_title(f'{case}' + (f'\ncorrelation {r:.3f}' if row == 0 else ''), fontsize=9)
             sub.set_xlabel('x (voxels of 1 mm)')
             sub.set_ylabel('y (voxels of 1 mm)')
-    fig.suptitle('Possible copies of the same scan: FLAIR at the middle axial slice of the brain box\n'
-                 '(gray scale: FLAIR intensity in arbitrary units, from 0 to each slice\'s 99.5th percentile)')
+    if show:
+        fig.suptitle('Possible copies of the same scan: FLAIR at the middle axial slice of the brain box\n'
+                     '(gray scale: FLAIR intensity in arbitrary units, from 0 to each slice\'s 99.5th percentile)')
     _save_show(fig, path)

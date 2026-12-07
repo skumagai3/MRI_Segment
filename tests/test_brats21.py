@@ -148,6 +148,33 @@ def test_save_folds(tmp_path):
         brats21.save_folds(tmp_path / 'folds.json', cases[:-1])
 
 
+def test_save_folds_sorted_by_2021_ids(tmp_path):
+    # 2023 ids whose 2021 ids sort in another order, like the -001 scans
+    cases = [f'BraTS-GLI-{i:05d}-000' for i in range(20)] + [f'BraTS-GLI-{i:05d}-001' for i in range(3)]
+    old = {c: f'BraTS2021_{i:05d}' for i, c in enumerate(cases[:20])}
+    old.update({c: f'BraTS2021_{1500 + i:05d}' for i, c in enumerate(cases[20:])})
+    old[cases[0]], old[cases[21]] = old[cases[21]], old[cases[0]]
+    header = ['BraTS2023', 'BraTS2021', 'BraTS2020']
+    rows = [[c, old[c], 'N/A'] for c in reversed(cases)] + [[None, None, None]]
+    sort_by = brats21.ids_2021(header, rows, cases)
+    assert sort_by == old
+    path = tmp_path / 'folds.json'
+    plain = brats21.save_folds(path, cases)
+    folds = brats21.save_folds(path, cases, sort_by)     # replaces the file sorted by case id
+    assert (tmp_path / 'folds_sorted_by_case_id.json').exists()
+    assert json.loads(path.read_text())['sorted_by'] == 'BraTS2021 id'
+    expected = msd.nnunet_folds(list(old.values()))
+    back = {v: k for k, v in old.items()}
+    assert [sorted(back[k] for k in f['val']) for f in expected] == [f['val'] for f in folds]
+    assert folds != plain
+    assert brats21.save_folds(path, cases, sort_by) == folds
+    with pytest.raises(ValueError):
+        brats21.save_folds(path, cases[:-1], {c: old[c] for c in cases[:-1]})
+    with pytest.raises(ValueError):
+        brats21.ids_2021(header, rows[1:], cases)
+    assert brats21.patient('BraTS-GLI-00097-001') == '00097'
+
+
 def test_layout():
     assert brats21.layout('BraTS2021_00000')['name'] == 'BraTS 2021'
     assert brats21.layout('BraTS-GLI-00000-000')['name'] == 'BraTS 2023'
