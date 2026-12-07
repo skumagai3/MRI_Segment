@@ -175,6 +175,25 @@ def test_save_folds_sorted_by_2021_ids(tmp_path):
     assert brats21.patient('BraTS-GLI-00097-001') == '00097'
 
 
+def test_save_fold_split(tmp_path):
+    cases = [f'BraTS-GLI-{i:05d}-000' for i in range(60)] + [f'BraTS-GLI-{i:05d}-001' for i in range(0, 60, 3)]
+    brats21.save_folds(tmp_path / 'folds.json', cases)
+    folds = json.loads((tmp_path / 'folds.json').read_text())['folds']
+    s = brats21.save_fold_split(tmp_path / 'split1.json', tmp_path / 'folds.json', 1)
+    assert s['test'] == folds[1]['val']
+    assert sorted(s['train'] + s['val']) == sorted(folds[1]['train']) and not set(s['train']) & set(s['val'])
+    assert len(s['val']) >= np.ceil(0.05 * len(folds[1]['train']))
+    assert not {brats21.patient(c) for c in s['val']} & {brats21.patient(c) for c in s['train']}
+    assert brats21.save_fold_split(tmp_path / 'split1.json', tmp_path / 'folds.json', 1) == s
+    with pytest.raises(ValueError):
+        brats21.save_fold_split(tmp_path / 'split1.json', tmp_path / 'folds.json', 1, seed=5)
+    assert train_read(tmp_path / 'split1.json') == s
+
+
+def train_read(path):
+    return json.loads(path.read_text())['subjects']
+
+
 def test_layout():
     assert brats21.layout('BraTS2021_00000')['name'] == 'BraTS 2021'
     assert brats21.layout('BraTS-GLI-00000-000')['name'] == 'BraTS 2023'

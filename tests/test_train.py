@@ -46,6 +46,7 @@ def test_tiny_run_end_to_end(local, tmp_path):
     assert (out / 'best.keras').exists() and (out / 'log.csv').exists()
     log = (out / 'log.csv').read_text()
     assert 'val_mean_region_dice' in log and 'val_dice_ET' in log
+    assert 'epoch_seconds' in log.splitlines()[0]
     scores = json.loads((out / 'test_scores.json').read_text())
     assert set(scores['subjects']) == {'S2', 'S3'}
     assert scores['summary']['regions']['ET']['hd95']['n'] <= 2
@@ -69,6 +70,14 @@ def test_tiny_run_end_to_end(local, tmp_path):
         q = f['softmax'].astype(np.float32)
         chosen = np.take_along_axis(q, f['labels'][..., None].astype(int), -1)[..., 0]
         assert np.all(q.max(-1) - chosen <= 1e-3)
+    # predicting only: nothing scored, predictions saved, rescore_run scores them
+    shutil.rmtree(out / 'predictions')
+    p = train.evaluate_run(out, score=False)
+    assert p['predicted'] == 2 and 'subjects' not in p
+    assert (out / 'predictions' / 'test' / 'S3.npz').exists()
+    assert json.dumps(train.rescore_run(out)['subjects']) == json.dumps(scores['subjects'])
+    with pytest.raises(ValueError):
+        train.evaluate_run(out, score=False, save_predictions=False)
     events = _events(out / 'tensorboard' / 'validation')
     assert {('epoch_mean_region_dice', 0), ('epoch_mean_region_dice', 1)} <= events
     assert ('validation slice: FLAIR, truth, prediction', 1) in events

@@ -94,9 +94,10 @@ DEFAULTS = {
                  'empty': 'brats',              # values for empty regions, see metrics.py
                  'image_voxels': IMAGE_VOXELS,  # voxels of the uncropped image, for specificity
                  'save_predictions': True,      # labels per subject in <run>/predictions/
-                 'save_softmax': False},        # also the softmax outputs (about 25 MB a subject)
+                 'save_softmax': False,         # also the softmax outputs (about 25 MB a subject)
+                 'score': True},                # False: only predict and save; score later with rescore_run
 }
-SAVE_SETTINGS = ('save_predictions', 'save_softmax')   # evaluate settings that don't change scores
+SAVE_SETTINGS = ('save_predictions', 'save_softmax', 'score')   # evaluate settings that don't change scores
 
 
 def load_config(cfg: dict) -> dict:
@@ -203,10 +204,10 @@ def run(config: dict, seed: int | None = None) -> Path:
     callbacks = ([ema] if ema else []) + [
         MRIValidation(val_batches, ema, predictor=predictor, log_dir=tb_local),
         keras.callbacks.TensorBoard(str(tb_local), write_graph=False),
+        ETA(tr['epochs']),      # before RunState, so log.csv gets each epoch's time
         RunState(out, train_data, monitor=es['monitor'], patience=es['patience'],
                  min_delta=es['min_delta'], ema=ema, tb_local=tb_local, state=state,
                  rows=read_log(out / 'log.csv'), best_model=predictor),
-        ETA(tr['epochs']),
     ]
     if first_epoch < tr['epochs'] and state.get('wait', 0) < es['patience']:
         model.fit(train_data, epochs=tr['epochs'], initial_epoch=first_epoch,
@@ -247,10 +248,16 @@ def evaluate_run(out: str | Path, subjects: str = 'test', limit: int | None = No
     ``limit`` predicts only the first ``limit`` subjects, to time a run
     before a long one; their predictions are saved but no scores file is
     written.
+
+    With ``evaluate.score`` False, the subjects are only predicted and saved
+    (``save_predictions`` must be on), and nothing is scored; scoring is CPU
+    work that :func:`rescore_run` can do later on a runtime without a GPU.
     '''
     out = Path(out)
     cfg = json.loads((out / 'config.json').read_text())
     ev, suffix = _evaluate_settings(cfg, overrides)
+    if not ev['score'] and not ev['save_predictions']:
+        raise ValueError('evaluate.score is False, so save_predictions must be True')
     split = read_split(cfg['data']['split'])
     cases = split[subjects][:limit] if limit else split[subjects]
     folder = out / 'predictions' / f'{subjects}{suffix}'
@@ -275,10 +282,15 @@ def evaluate_run(out: str | Path, subjects: str = 'test', limit: int | None = No
                 if ev['save_softmax']:
                     arrays['softmax'] = p.astype(np.float16)
                 np.savez_compressed(folder / f'{s.case}.npz', **arrays)
+        if not ev['score']:
+            print(f'{i + 1} of {len(cases)}: {s.case} predicted; {_eta(i + 1, len(cases), start)}', flush=True)
+            continue
         per_subject[s.case] = _score_subject(pred, np.asarray(s.labels), ev)
         print(f"{i + 1} of {len(cases)}: {s.case} region Dice "
               + ', '.join(f"{r} {v['dice']:.3g}" for r, v in per_subject[s.case]['regions'].items())
               + f'; {_eta(i + 1, len(cases), start)}', flush=True)
+    if not ev['score']:
+        return {'settings': ev, 'predicted': len(cases), 'folder': str(folder)}
     result = {'settings': ev, 'summary': summarize(per_subject), 'subjects': per_subject}
     if not limit:
         (out / f'{subjects}_scores{suffix}.json').write_text(json.dumps(result, indent=1))

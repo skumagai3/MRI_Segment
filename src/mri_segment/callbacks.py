@@ -125,7 +125,8 @@ def backfill_tensorboard(rows: list[dict], log_dir: str | Path) -> None:
 
 
 class ETA(keras.callbacks.Callback):
-    '''Prints the time per epoch and an estimate of the time left after each epoch.'''
+    '''Prints the time per epoch and an estimate of the time left after each epoch,
+    and adds the epoch's time in seconds to the logs as ``epoch_seconds``.'''
 
     def __init__(self, epochs: int):
         super().__init__()
@@ -134,9 +135,14 @@ class ETA(keras.callbacks.Callback):
     def on_train_begin(self, logs=None):
         self.start, self.first = time.time(), None
 
+    def on_epoch_begin(self, epoch, logs=None):
+        self.epoch_start = time.time()
+
     def on_epoch_end(self, epoch, logs=None):
         if self.first is None:
             self.first = epoch
+        if logs is not None:     # seconds for this epoch, validation included; RunState logs it
+            logs['epoch_seconds'] = time.time() - self.epoch_start
         done = epoch - self.first + 1
         elapsed = time.time() - self.start
         left = elapsed / done * (self.epochs - epoch - 1)

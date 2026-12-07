@@ -28,7 +28,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import msd
+from . import msd, shards
 from .brats21 import CHANNELS
 from .metrics import region_scores
 from .msd import _eta
@@ -121,11 +121,8 @@ def folder_size(folder: str | Path) -> float:
     return sum(p.stat().st_size for p in Path(folder).rglob('*') if p.is_file()) / 1e9
 
 
-# Packing the preprocessed data. Drive is slow at reading many files one
-# after another (about 4 s per file was seen when copying nnU-Net's
-# preprocessed files to a Colab runtime), so the files are stored a second
-# time as a few large tar files, which a training session copies and unpacks
-# on the Colab disk. The tar files are not compressed: nnU-Net's files are.
+# The preprocessed data are also stored as a few large tar files, which a
+# GPU session copies much faster than the loose files (see shards.py).
 DATA_FOLDER = 'nnUNetPlans_3d_fullres'
 SHARDS = 'shards'
 
@@ -143,33 +140,6 @@ def case_files(dataset: str | Path, case: str, data_folder: str = DATA_FOLDER, g
     return names
 
 
-def _copy_all(pairs: list[tuple[Path, Path]], workers: int) -> None:
-    import shutil
-    from concurrent.futures import ThreadPoolExecutor
-    for dst in {d.parent for _, d in pairs}:
-        dst.mkdir(parents=True, exist_ok=True)
-    with ThreadPoolExecutor(workers) as pool:
-        list(pool.map(lambda sd: shutil.copyfile(*sd), pairs))
-
-
-def _write_tar(dataset: Path, names: list[str], out: Path, staging: Path, workers: int) -> int:
-    '''Copy ``names`` from ``dataset`` to ``staging`` (``workers`` at a time), tar them
-    there and copy the tar to ``out``. Returns the tar's size in bytes.'''
-    import shutil
-    import tarfile
-    shutil.rmtree(staging, ignore_errors=True)
-    _copy_all([(dataset / n, staging / 'files' / n) for n in names], workers)
-    local = staging / out.name
-    with tarfile.open(local, 'w') as tar:
-        for n in names:
-            tar.add(staging / 'files' / n, arcname=n)
-    size = local.stat().st_size
-    shutil.copyfile(local, out.with_suffix('.part'))
-    out.with_suffix('.part').rename(out)      # a tar on Drive is always complete
-    shutil.rmtree(staging, ignore_errors=True)
-    return size
-
-
 def pack_shards(preprocessed_root: str | Path, cases: list[str], smoke_cases: list[str], staging: str | Path,
                 cases_per_shard: int = 110, workers: int = 16, data_folder: str = DATA_FOLDER) -> dict:
     '''Store the preprocessed dataset as a few tar files in ``<dataset>/shards``.
@@ -179,58 +149,29 @@ def pack_shards(preprocessed_root: str | Path, cases: list[str], smoke_cases: li
     labels); ``part_00.tar``, ... the data and reference labels of all
     ``cases``, ``cases_per_shard`` each. Files are read ``workers`` at a time
     and staged in ``staging`` (a local folder). Tar files already there are
-    kept, so an interrupted run continues. Writes and returns ``shards.json``,
-    which lists the cases in each file. Prints progress with the time left.
+    kept, so an interrupted run continues. Writes and returns ``shards.json``
+    (:func:`mri_segment.shards.pack`), which lists the cases in each file.
     '''
     dataset = Path(preprocessed_root) / DATASET_NAME
-    out = dataset / SHARDS
-    out.mkdir(exist_ok=True)
     parts = {f'part_{k:02d}.tar': cases[i:i + cases_per_shard]
              for k, i in enumerate(range(0, len(cases), cases_per_shard))}
-    plan = {'meta.tar': ([p.name for p in sorted(dataset.iterdir()) if p.is_file()], []),
-            'smoke.tar': (None, smoke_cases)}
-    plan.update({name: (None, c) for name, c in parts.items()})
-    todo = [name for name in plan if not (out / name).exists()]
-    print(f'{len(plan) - len(todo)} of {len(plan)} tar files already on Drive; {len(todo)} to write')
-    start, done_cases = time.time(), 0
-    total_cases = sum(len(plan[n][1]) for n in todo)
-    for name in todo:
-        files, cs = plan[name]
-        if files is None:
-            files = [f for c in cs for f in case_files(dataset, c, data_folder, gt=name != 'smoke.tar')]
-        size = _write_tar(dataset, files, out / name, Path(staging), workers)
-        done_cases += len(cs)
-        print(f'{name}: {len(files)} files, {size / 1e9:.2f} GB; '
-              + (_eta(done_cases, total_cases, start) if cs else f'{(time.time() - start) / 60:.1f} min elapsed'),
-              flush=True)
-    manifest = {'data_folder': data_folder,
-                'files': {name: {'cases': plan[name][1], 'bytes': (out / name).stat().st_size} for name in plan}}
-    (out / 'shards.json').write_text(json.dumps(manifest, indent=1))
+    groups = {'meta.tar': [], 'smoke.tar': smoke_cases, **parts}
+    plan = {'meta.tar': [p.name for p in sorted(dataset.iterdir()) if p.is_file()]}
+    for name, cs in groups.items():
+        if name != 'meta.tar':
+            plan[name] = [f for c in cs for f in case_files(dataset, c, data_folder, gt=name != 'smoke.tar')]
+    manifest = shards.pack(dataset, plan, dataset / SHARDS, staging, cases=groups, workers=workers)
+    manifest['data_folder'] = data_folder
+    (dataset / SHARDS / 'shards.json').write_text(json.dumps(manifest, indent=1))
     return manifest
 
 
 def unpack_shards(preprocessed_root: str | Path, dest_root: str | Path, names: list[str], workers: int = 4) -> float:
     '''Copy the tar files ``names`` from ``<preprocessed_root>/<dataset>/shards``
-    (``workers`` at a time), unpack them into ``<dest_root>/<dataset>`` and delete
-    the copies. Prints the time taken and the copy speed; returns the speed in GB/s.'''
-    import shutil
-    import tarfile
-    src = Path(preprocessed_root) / DATASET_NAME / SHARDS
-    dst = Path(dest_root) / DATASET_NAME
-    tmp = Path(dest_root) / '_tars'
-    start = time.time()
-    _copy_all([(src / n, tmp / n) for n in names], workers)
-    copy_s = time.time() - start
-    size = sum((tmp / n).stat().st_size for n in names)
-    for n in names:
-        with tarfile.open(tmp / n) as tar:
-            tar.extractall(dst, filter='data')
-        (tmp / n).unlink()
-    shutil.rmtree(tmp, ignore_errors=True)
-    rate = size / 1e9 / max(copy_s, 1e-3)
-    print(f'copied {len(names)} tar files ({size / 1e9:.2f} GB) in {copy_s / 60:.1f} min ({rate * 1000:.0f} MB/s), '
-          f'unpacked in {(time.time() - start - copy_s) / 60:.1f} min')
-    return rate
+    and unpack them into ``<dest_root>/<dataset>`` (:func:`mri_segment.shards.unpack`).
+    Returns the copy speed in GB/s.'''
+    return shards.unpack(Path(preprocessed_root) / DATASET_NAME / SHARDS, names,
+                         Path(dest_root) / DATASET_NAME, workers)
 
 
 def trainer_script(trainer: str, plans: str, configuration: str, fold: int, device: str, train: bool) -> str:

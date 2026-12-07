@@ -83,7 +83,7 @@ def test_pack_and_unpack(tmp_path):
     out = tmp_path / 'smoke' / nx.DATASET_NAME
     assert rate > 0 and (out / 'nnUNetPlans.json').read_text() == 'nnUNetPlans.json'
     assert nx.preprocessed_cases(out / nx.DATA_FOLDER) == sorted(ids[:2])
-    assert not (out / 'gt_segmentations').exists() and not (tmp_path / 'smoke' / '_tars').exists()
+    assert not (out / 'gt_segmentations').exists() and not list((tmp_path / 'smoke').glob('_tars*'))
     # the full set: the same files as on Drive
     nx.unpack_shards(tmp_path / 'drive', tmp_path / 'local', ['meta.tar'] + [n for n in m['files'] if n.startswith('part_')])
     local = tmp_path / 'local' / nx.DATASET_NAME

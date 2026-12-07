@@ -357,3 +357,44 @@ def save_folds(path: str | Path, cases: list[str], sort_by: dict[str, str] | Non
             return saved['folds']
     path.write_text(json.dumps(record, indent=1))
     return folds
+
+
+def save_fold_split(path: str | Path, folds_path: str | Path, fold: int, val_fraction: float = 0.05,
+                    seed: int = 0) -> dict:
+    '''Write the training split of fold ``fold`` (from :func:`save_folds`) to ``path``.
+
+    The held-out cases of the fold are the test subjects. A share
+    ``val_fraction`` of its training cases (at least that many, rounded up
+    to whole patients) is set aside as validation subjects, which pick the
+    epoch kept and stop training early; the rest are the training subjects.
+    The validation cases are drawn by patient (:func:`patient`), so the two
+    scans of a patient are both in training or both in validation. The held-out
+    cases are never used for these choices.
+
+    If the file is already there, it is checked against this split instead,
+    and a difference is an error: runs may already use it.
+    '''
+    folds = json.loads(Path(folds_path).read_text())['folds']
+    train, test = list(folds[fold]['train']), list(folds[fold]['val'])
+    by_patient: dict[str, list[str]] = {}
+    for c in train:
+        by_patient.setdefault(patient(c), []).append(c)
+    order = np.random.default_rng(seed).permutation(sorted(by_patient))
+    want, val = int(np.ceil(val_fraction * len(train))), []
+    for p in order:
+        if len(val) >= want:
+            break
+        val += by_patient[p]
+    val_set = set(val)
+    subjects = {'train': [c for c in train if c not in val_set], 'val': sorted(val), 'test': test}
+    record = {'method': f'fold {fold} of folds.json; validation: {val_fraction:g} of the training cases, '
+                        f'drawn by patient (seed {seed}); test: the held-out cases',
+              'fold': fold, 'subjects': subjects}
+    path = Path(path)
+    if path.exists():
+        saved = json.loads(path.read_text())
+        if saved['subjects'] != subjects:
+            raise ValueError(f'{path} holds a different split; runs may use it, so it is not replaced')
+        return saved['subjects']
+    path.write_text(json.dumps(record, indent=1))
+    return subjects
