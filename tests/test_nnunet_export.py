@@ -51,27 +51,76 @@ def test_export_parallel(cache, tmp_path):
     assert len(list((parallel / 'imagesTr').glob('*.nii.gz'))) == 4 * len(cases())
 
 
-def test_smoke_subset(tmp_path):
-    full = tmp_path / 'pre' / nx.DATASET_NAME
-    data = full / 'nnUNetPlans_3d_fullres'
+def fake_preprocessed(root, ids):
+    full = root / nx.DATASET_NAME
+    data = full / nx.DATA_FOLDER
     data.mkdir(parents=True)
-    for name in ('nnUNetPlans.json', 'dataset.json', 'dataset_fingerprint.json'):
-        (full / name).write_text('{}')
-    (full / 'splits_final.json').write_text('[]')
-    ids = ['BraTS-GLI-00097-000', 'BraTS-GLI-00097-001', 'BraTS-GLI-00098-000']
+    (full / 'gt_segmentations').mkdir()
+    for name in ('nnUNetPlans.json', 'dataset.json', 'splits_final.json'):
+        (full / name).write_text(name)
     for c in ids:
         for suffix in ('.b2nd', '_seg.b2nd', '.pkl'):
-            (data / f'{c}{suffix}').write_text(c)
-    assert nx.preprocessed_cases(data) == ids
-    out = nx.smoke_subset(tmp_path / 'pre', tmp_path / 'smoke', ['BraTS-GLI-00097-000'], ['BraTS-GLI-00098-000'])
-    assert sorted(p.name for p in (out / 'nnUNetPlans_3d_fullres').iterdir()) == sorted(
-        f'{c}{s}' for c in ('BraTS-GLI-00097-000', 'BraTS-GLI-00098-000') for s in ('.b2nd', '_seg.b2nd', '.pkl'))
-    assert json.loads((out / 'splits_final.json').read_text()) == [
-        {'train': ['BraTS-GLI-00097-000'], 'val': ['BraTS-GLI-00098-000']}]
-    assert (out / 'nnUNetPlans.json').exists() and json.loads((full / 'splits_final.json').read_text()) == []
-    assert nx.folder_size(out) > 0
-    with pytest.raises(ValueError, match='not in'):
-        nx.smoke_subset(tmp_path / 'pre', tmp_path / 'smoke2', ['BraTS-GLI-00099-000'], [])
+            (data / f'{c}{suffix}').write_text(c + suffix)
+        (full / 'gt_segmentations' / f'{c}.nii.gz').write_text(c)
+    return full
+
+
+def test_pack_and_unpack(tmp_path):
+    ids = [f'BraTS-GLI-{i:05d}-000' for i in range(7)] + ['BraTS-GLI-00003-001']
+    full = fake_preprocessed(tmp_path / 'drive', ids)
+    assert nx.preprocessed_cases(full / nx.DATA_FOLDER) == sorted(ids)
+    m = nx.pack_shards(tmp_path / 'drive', ids, ids[:2], tmp_path / 'staging', cases_per_shard=3, workers=4)
+    assert list(m['files']) == ['meta.tar', 'smoke.tar', 'part_00.tar', 'part_01.tar', 'part_02.tar']
+    assert m['files']['part_02.tar']['cases'] == ids[6:]
+    assert not (tmp_path / 'staging').exists() and not list((full / nx.SHARDS).glob('*.part'))
+    # an interrupted run continues: a missing tar is written again, the others are kept
+    before = (full / nx.SHARDS / 'part_00.tar').stat().st_mtime_ns
+    (full / nx.SHARDS / 'part_01.tar').unlink()
+    nx.pack_shards(tmp_path / 'drive', ids, ids[:2], tmp_path / 'staging', cases_per_shard=3)
+    assert (full / nx.SHARDS / 'part_00.tar').stat().st_mtime_ns == before
+    # the smoke files: plans and two cases, no reference labels
+    rate = nx.unpack_shards(tmp_path / 'drive', tmp_path / 'smoke', ['meta.tar', 'smoke.tar'])
+    out = tmp_path / 'smoke' / nx.DATASET_NAME
+    assert rate > 0 and (out / 'nnUNetPlans.json').read_text() == 'nnUNetPlans.json'
+    assert nx.preprocessed_cases(out / nx.DATA_FOLDER) == sorted(ids[:2])
+    assert not (out / 'gt_segmentations').exists() and not (tmp_path / 'smoke' / '_tars').exists()
+    # the full set: the same files as on Drive
+    nx.unpack_shards(tmp_path / 'drive', tmp_path / 'local', ['meta.tar'] + [n for n in m['files'] if n.startswith('part_')])
+    local = tmp_path / 'local' / nx.DATASET_NAME
+    drive_files = sorted(str(p.relative_to(full)) for p in full.rglob('*') if p.is_file() and nx.SHARDS not in p.parts)
+    local_files = sorted(str(p.relative_to(local)) for p in local.rglob('*') if p.is_file())
+    assert local_files == drive_files
+    assert (local / nx.DATA_FOLDER / f'{ids[7]}_seg.b2nd').read_text() == f'{ids[7]}_seg.b2nd'
+    (full / nx.DATA_FOLDER / f'{ids[0]}.pkl').unlink()
+    with pytest.raises(FileNotFoundError):
+        nx.case_files(full, ids[0])
+
+
+def test_trainer_script_with_nnunet(tmp_path):
+    # nnU-Net's own call, on the CPU: needs nnunetv2 (and torch) installed, so skipped otherwise
+    pytest.importorskip('nnunetv2')
+    import os
+    import subprocess
+    import sys
+    from conftest import fake_case
+    cache = tmp_path / 'cache'
+    cache.mkdir()
+    ids = [f'BraTS2021_{i:05d}' for i in range(5)]
+    for i, c in enumerate(ids):
+        case = fake_case((24, 24, 20), i)
+        case['shape'] = np.array([30, 32, 26])
+        case['box'] = np.array([[3, 27], [4, 28], [3, 23]])
+        case['affine'] = np.eye(4)
+        msd.save_case(case, cache / f'{c}.npz')
+    nx.export_dataset(cache, tmp_path / 'raw', ids)
+    env = {**os.environ, 'nnUNet_raw': str(tmp_path / 'raw'), 'nnUNet_preprocessed': str(tmp_path / 'pre'),
+           'nnUNet_results': str(tmp_path / 'results')}
+    subprocess.run(['nnUNetv2_plan_and_preprocess', '-d', str(nx.DATASET_ID), '-c', '3d_fullres', '-np', '1'],
+                   env=env, check=True, capture_output=True)
+    code = nx.trainer_script('nnUNetTrainer_5epochs', 'nnUNetPlans', '3d_fullres', 0, 'cpu', train=False)
+    r = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert 'built and initialized nnUNetTrainer_5epochs' in r.stdout
 
 
 def test_splits(cache, tmp_path):

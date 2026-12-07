@@ -121,32 +121,127 @@ def folder_size(folder: str | Path) -> float:
     return sum(p.stat().st_size for p in Path(folder).rglob('*') if p.is_file()) / 1e9
 
 
-def smoke_subset(preprocessed_root: str | Path, out_root: str | Path, train: list[str], val: list[str],
-                 data_folder: str = 'nnUNetPlans_3d_fullres') -> Path:
-    '''A copy of part of the preprocessed dataset, for timing a few epochs.
+# Packing the preprocessed data. Drive is slow at reading many files one
+# after another (about 4 s per file was seen when copying nnU-Net's
+# preprocessed files to a Colab runtime), so the files are stored a second
+# time as a few large tar files, which a training session copies and unpacks
+# on the Colab disk. The tar files are not compressed: nnU-Net's files are.
+DATA_FOLDER = 'nnUNetPlans_3d_fullres'
+SHARDS = 'shards'
 
-    Copies the top-level files of ``preprocessed_root/DATASET_NAME`` (plans,
-    dataset.json, fingerprint) and the preprocessed files of the cases in
-    ``train`` and ``val`` to ``out_root/DATASET_NAME``, and writes a
-    ``splits_final.json`` with one fold of those cases. The full dataset and
-    its split file are not touched.
-    '''
-    import shutil
-    src = Path(preprocessed_root) / DATASET_NAME
-    dst = Path(out_root) / DATASET_NAME
-    (dst / data_folder).mkdir(parents=True, exist_ok=True)
-    for p in src.iterdir():
-        if p.is_file() and p.name != 'splits_final.json':
-            shutil.copy(p, dst / p.name)
-    for case in train + val:
-        for p in (src / data_folder).glob(f'{case}[._]*'):
-            if p.name.split('.')[0] in (case, f'{case}_seg'):
-                shutil.copy(p, dst / data_folder / p.name)
-    missing = sorted(set(train + val) - set(preprocessed_cases(dst / data_folder)))
+
+def case_files(dataset: str | Path, case: str, data_folder: str = DATA_FOLDER, gt: bool = True) -> list[str]:
+    '''Paths (relative to the dataset folder) of one case's preprocessed files:
+    data, segmentation and properties, and the reference label file in
+    ``gt_segmentations`` (read by nnU-Net's final validation) if ``gt``.'''
+    names = [f'{data_folder}/{case}{s}' for s in ('.b2nd', '_seg.b2nd', '.pkl')]
+    if gt:
+        names.append(f'gt_segmentations/{case}.nii.gz')
+    missing = [n for n in names if not (Path(dataset) / n).exists()]
     if missing:
-        raise ValueError(f'{len(missing)} cases are not in {src / data_folder}, e.g. {missing[:3]}')
-    (dst / 'splits_final.json').write_text(json.dumps([{'train': train, 'val': val}], indent=1))
-    return dst
+        raise FileNotFoundError(f'{case}: missing {missing}')
+    return names
+
+
+def _copy_all(pairs: list[tuple[Path, Path]], workers: int) -> None:
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    for dst in {d.parent for _, d in pairs}:
+        dst.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(workers) as pool:
+        list(pool.map(lambda sd: shutil.copyfile(*sd), pairs))
+
+
+def _write_tar(dataset: Path, names: list[str], out: Path, staging: Path, workers: int) -> int:
+    '''Copy ``names`` from ``dataset`` to ``staging`` (``workers`` at a time), tar them
+    there and copy the tar to ``out``. Returns the tar's size in bytes.'''
+    import shutil
+    import tarfile
+    shutil.rmtree(staging, ignore_errors=True)
+    _copy_all([(dataset / n, staging / 'files' / n) for n in names], workers)
+    local = staging / out.name
+    with tarfile.open(local, 'w') as tar:
+        for n in names:
+            tar.add(staging / 'files' / n, arcname=n)
+    size = local.stat().st_size
+    shutil.copyfile(local, out.with_suffix('.part'))
+    out.with_suffix('.part').rename(out)      # a tar on Drive is always complete
+    shutil.rmtree(staging, ignore_errors=True)
+    return size
+
+
+def pack_shards(preprocessed_root: str | Path, cases: list[str], smoke_cases: list[str], staging: str | Path,
+                cases_per_shard: int = 110, workers: int = 16, data_folder: str = DATA_FOLDER) -> dict:
+    '''Store the preprocessed dataset as a few tar files in ``<dataset>/shards``.
+
+    ``meta.tar`` holds the top-level files (plans, dataset.json, fingerprint,
+    split file); ``smoke.tar`` the data of ``smoke_cases`` (no reference
+    labels); ``part_00.tar``, ... the data and reference labels of all
+    ``cases``, ``cases_per_shard`` each. Files are read ``workers`` at a time
+    and staged in ``staging`` (a local folder). Tar files already there are
+    kept, so an interrupted run continues. Writes and returns ``shards.json``,
+    which lists the cases in each file. Prints progress with the time left.
+    '''
+    dataset = Path(preprocessed_root) / DATASET_NAME
+    out = dataset / SHARDS
+    out.mkdir(exist_ok=True)
+    parts = {f'part_{k:02d}.tar': cases[i:i + cases_per_shard]
+             for k, i in enumerate(range(0, len(cases), cases_per_shard))}
+    plan = {'meta.tar': ([p.name for p in sorted(dataset.iterdir()) if p.is_file()], []),
+            'smoke.tar': (None, smoke_cases)}
+    plan.update({name: (None, c) for name, c in parts.items()})
+    todo = [name for name in plan if not (out / name).exists()]
+    print(f'{len(plan) - len(todo)} of {len(plan)} tar files already on Drive; {len(todo)} to write')
+    start, done_cases = time.time(), 0
+    total_cases = sum(len(plan[n][1]) for n in todo)
+    for name in todo:
+        files, cs = plan[name]
+        if files is None:
+            files = [f for c in cs for f in case_files(dataset, c, data_folder, gt=name != 'smoke.tar')]
+        size = _write_tar(dataset, files, out / name, Path(staging), workers)
+        done_cases += len(cs)
+        print(f'{name}: {len(files)} files, {size / 1e9:.2f} GB; '
+              + (_eta(done_cases, total_cases, start) if cs else f'{(time.time() - start) / 60:.1f} min elapsed'),
+              flush=True)
+    manifest = {'data_folder': data_folder,
+                'files': {name: {'cases': plan[name][1], 'bytes': (out / name).stat().st_size} for name in plan}}
+    (out / 'shards.json').write_text(json.dumps(manifest, indent=1))
+    return manifest
+
+
+def unpack_shards(preprocessed_root: str | Path, dest_root: str | Path, names: list[str], workers: int = 4) -> float:
+    '''Copy the tar files ``names`` from ``<preprocessed_root>/<dataset>/shards``
+    (``workers`` at a time), unpack them into ``<dest_root>/<dataset>`` and delete
+    the copies. Prints the time taken and the copy speed; returns the speed in GB/s.'''
+    import shutil
+    import tarfile
+    src = Path(preprocessed_root) / DATASET_NAME / SHARDS
+    dst = Path(dest_root) / DATASET_NAME
+    tmp = Path(dest_root) / '_tars'
+    start = time.time()
+    _copy_all([(src / n, tmp / n) for n in names], workers)
+    copy_s = time.time() - start
+    size = sum((tmp / n).stat().st_size for n in names)
+    for n in names:
+        with tarfile.open(tmp / n) as tar:
+            tar.extractall(dst, filter='data')
+        (tmp / n).unlink()
+    shutil.rmtree(tmp, ignore_errors=True)
+    rate = size / 1e9 / max(copy_s, 1e-3)
+    print(f'copied {len(names)} tar files ({size / 1e9:.2f} GB) in {copy_s / 60:.1f} min ({rate * 1000:.0f} MB/s), '
+          f'unpacked in {(time.time() - start - copy_s) / 60:.1f} min')
+    return rate
+
+
+def trainer_script(trainer: str, plans: str, configuration: str, fold: int, device: str, train: bool) -> str:
+    '''Python code that builds an nnU-Net trainer through nnU-Net's own
+    ``get_trainer_from_args`` and then trains it (``train``) or only
+    initializes it (network, loss, optimizer), as a check that costs no GPU time.'''
+    return ('import torch\n'
+            'from nnunetv2.run.run_training import get_trainer_from_args\n'
+            f't = get_trainer_from_args({str(DATASET_ID)!r}, {configuration!r}, {int(fold)}, {trainer!r}, '
+            f'{plans!r}, device=torch.device({device!r}))\n'
+            + ('t.run_training()\n' if train else "t.initialize()\nprint('built and initialized', type(t).__name__)\n"))
 
 
 def write_splits(folds_path: str | Path, preprocessed_root: str | Path) -> Path:
