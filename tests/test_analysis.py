@@ -3,6 +3,7 @@ import math
 import matplotlib
 import nibabel as nib
 import numpy as np
+import pytest
 
 from mri_segment import analysis, msd
 
@@ -112,3 +113,18 @@ def test_plot_cases(tmp_path):
                         path=tmp_path / 'e.png')
     assert (tmp_path / 'e.png').stat().st_size > 0
     assert analysis._focus_slice([np.zeros((3, 3, 5), bool)]) == 2
+
+
+def test_ranked_cases():
+    rows = []
+    for i, d in enumerate([0.9, 0.5, 0.7, 0.95, 0.6]):
+        row = {'fold': 0, 'case': f'C{i}'}
+        for r in analysis.REGIONS:
+            row.update({f'dice_{r}': d, f'reference_{r}': 10})
+        rows.append(row)
+    rows[3]['reference_ET'] = 0                                   # not ranked: no ET in the reference
+    rows.append({**rows[0], 'fold': 1, 'case': 'other fold'})
+    assert analysis.ranked_cases(rows, 0) == [('C0', 1, 4), ('C2', 2, 4)]
+    assert analysis.ranked_cases(rows, 0, [4]) == [('C1', 4, 4)]
+    with pytest.raises(ValueError):
+        analysis.ranked_cases(rows, 0, [5])

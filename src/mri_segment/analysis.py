@@ -120,6 +120,27 @@ def label_confusion(scores: dict[int, dict], cases: list[str] | None = None) -> 
     return total, np.divide(total, n, out=np.full(total.shape, np.nan), where=n > 0)
 
 
+def ranked_cases(rows: list[dict], fold: int, ranks=('best', 'median')) -> list[tuple[str, int, int]]:
+    '''Cases of a fold at given ranks of our mean Dice over WT, TC and ET.
+
+    Only cases whose reference has all three regions are ranked, so that
+    every region is shown and none gets the BraTS value for an empty one.
+    Rank 1 is the highest mean Dice. ``ranks`` holds ranks (int) or
+    ``'best'`` (rank 1) and ``'median'`` (rank ``(n + 1) // 2``). Returns
+    ``(case, rank, n)`` for each, ``n`` being the number of cases ranked.
+    '''
+    sel = [r for r in rows if r['fold'] == fold and all(r[f'reference_{g}'] > 0 for g in REGIONS)]
+    order = sorted(sel, key=lambda r: -np.mean([r[f'dice_{g}'] for g in REGIONS]))
+    n = len(order)
+    out = []
+    for k in ranks:
+        rank = 1 if k == 'best' else (n + 1) // 2 if k == 'median' else int(k)
+        if not 1 <= rank <= n:
+            raise ValueError(f'rank {k!r} is outside 1..{n}')
+        out.append((order[rank - 1]['case'], rank, n))
+    return out
+
+
 def _plt():
     import matplotlib.pyplot as plt
     return plt
@@ -248,7 +269,8 @@ def _focus_slice(masks: list[np.ndarray]) -> int:
 
 def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path], nnunet: dict[str, str | Path | None],
                table: dict[str, dict], focus: dict[str, str] | None = None, path: str | Path | None = None,
-               channels=('FLAIR', 'T1gd')) -> None:
+               channels=('FLAIR', 'T1gd'), row_labels: dict[str, str] | None = None,
+               title: str = 'Held-out cases: MRI channels, reference labels and predictions at one axial slice') -> None:
     '''For each case, one row: two MRI channels, the reference labels, ours and nnU-Net's.
 
     ``ours`` maps a case to its saved prediction (``.npz``, on the brain box),
@@ -256,6 +278,8 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
     the brain box) or None, and ``table`` to its row of :func:`case_table`.
     The axial slice shown is the one where the reference and our prediction
     together have the most of the region ``focus[case]`` (WT by default).
+    ``row_labels`` adds a line above a case's name at the left of its row
+    (e.g. its rank); ``title`` is the figure title.
     '''
     import nibabel as nib
     from matplotlib.colors import ListedColormap
@@ -305,21 +329,22 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
             ax.imshow(flair.T, origin='lower', cmap='gray', vmin=0, vmax=vmax, extent=extent)
             ax.imshow(lab[:, :, z].T, origin='lower', cmap=cmap, vmin=-0.5, vmax=3.5, alpha=0.6,
                       interpolation='nearest', extent=extent)
-            title = name
+            panel_title = name
             if name == 'our U-Net':
-                title += f'\nDice {d("dice_")}'
+                panel_title += f'\nDice {d("dice_")}'
             elif name == 'nnU-Net':
-                title += f'\nDice {d("nnunet_dice_")}'
+                panel_title += f'\nDice {d("nnunet_dice_")}'
             else:
-                title += '\nvoxels ' + ', '.join(f'{r} {t[f"reference_{r}"]}' for r in REGIONS)
-            ax.set_title(title, fontsize=10)
-        row[0].set_ylabel(f'{case}\nfold {t["fold"]}, z = {box[2][0] + z} mm\ny (mm)')
+                panel_title += '\nvoxels ' + ', '.join(f'{r} {t[f"reference_{r}"]}' for r in REGIONS)
+            ax.set_title(panel_title, fontsize=10)
+        label = f'{row_labels[case]}\n' if row_labels and case in row_labels else ''
+        row[0].set_ylabel(f'{label}{case}\nfold {t["fold"]}, z = {box[2][0] + z} mm\ny (mm)')
         for ax in row:
             ax.set_xlabel('x (mm)')
     axes[0][-1].legend(handles=[Patch(color=LABEL_COLORS[i], label=brats21.LABELS[i]) for i in (1, 2, 3)],
                        loc='upper left', bbox_to_anchor=(1.02, 1), borderaxespad=0, fontsize=9,
                        title='labels (over FLAIR)')
-    fig.suptitle('Held-out cases: MRI channels, reference labels and predictions at one axial slice')
+    fig.suptitle(title)
     fig.tight_layout(rect=(0, 0, 1, 1 - 0.3 / fig.get_figheight()))   # room for the title above the first row
     if path:
         fig.savefig(path, dpi=110, bbox_inches='tight')
