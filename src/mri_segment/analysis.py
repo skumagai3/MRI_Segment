@@ -300,6 +300,7 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
                 ax.text(0.5, 0.5, 'no nnU-Net prediction\nfor this fold', ha='center', va='center',
                         transform=ax.transAxes)
                 ax.set_title(name, fontsize=10)
+                ax.axis('off')
                 continue
             ax.imshow(flair.T, origin='lower', cmap='gray', vmin=0, vmax=vmax, extent=extent)
             ax.imshow(lab[:, :, z].T, origin='lower', cmap=cmap, vmin=-0.5, vmax=3.5, alpha=0.6,
@@ -319,4 +320,7 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
                        loc='upper left', bbox_to_anchor=(1.02, 1), borderaxespad=0, fontsize=9,
                        title='labels (over FLAIR)')
     fig.suptitle('Held-out cases: MRI channels, reference labels and predictions at one axial slice')
-    _save_show(fig, path)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.3 / fig.get_figheight()))   # room for the title above the first row
+    if path:
+        fig.savefig(path, dpi=110, bbox_inches='tight')
+    plt.show()
