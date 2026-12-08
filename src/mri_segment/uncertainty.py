@@ -663,7 +663,6 @@ def plot_reliability(results: dict, path: str | Path | None = None, regions: dic
             handles.setdefault(f'{label}: voxels per bin', h)
         top.set_xlim(0, 1)
         top.set_ylim(0, 1)
-        top.set_aspect('equal', adjustable='box')
         top.set_ylabel(f'fraction of voxels in the reference {r}')
         top.set_title(f'{r}: ECE all bins / ({INTERMEDIATE[0]}, {INTERMEDIATE[1]}]\n' + ', '.join(
             f'{label} {ece(c[r]):.2g} / {ece(c[r], *INTERMEDIATE):.2g}' for label, c in results.items()),
