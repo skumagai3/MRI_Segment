@@ -98,3 +98,42 @@ def test_slice_with_most_tumor():
     y[0, 0, 0, 1] = 1
     x = np.zeros((2, 8, 8, 8, 4), np.float32)
     assert slice_with_most_tumor([(x, y[:1] * 0), (x, y)]) == (1, 1, 5)
+
+
+def test_predict_and_score_other_cases(local, tmp_path):
+    '''Several trained runs predict cases outside their split; their mean softmax is the ensemble.'''
+    base = {'output': str(tmp_path / 'runs'),
+            'data': {'local': str(local), 'split': str(tmp_path / 'split.json')},
+            'model': {'depth': 3, 'base_filters': 4},
+            'training': {'crop': [32, 32, 32], 'batch_size': 2, 'steps_per_epoch': 1, 'epochs': 1,
+                         'val_crop': [32, 32, 32], 'val_batches': 1, 'mixed_precision': False,
+                         'xla': False},
+            'evaluate': {'crop': [32, 32, 32], 'margin': 4}}
+    runs = [train.run({**base, 'name': f'm{k}'}, seed=k) for k in (1, 2)]
+    cases = ['S1', 'S3']                        # S1 is a training case of the runs; any case works
+    folder = tmp_path / 'external'
+    r = train.predict_cases(runs, local, cases, folder, save_member_softmax=True)
+    assert set(r['seconds']) == set(cases)
+    for case in cases:
+        with np.load(folder / 'm1_seed1' / f'{case}.npz') as a, np.load(folder / 'm2_seed2' / f'{case}.npz') as b, \
+                np.load(folder / 'ensemble' / f'{case}.npz') as e:
+            mean = (a['softmax'].astype(np.float32) + b['softmax'].astype(np.float32)) / 2
+            assert np.allclose(e['softmax'].astype(np.float32), mean, atol=2e-3)
+            chosen = np.take_along_axis(mean, e['labels'][..., None].astype(int), -1)[..., 0]
+            assert np.all(mean.max(-1) - chosen <= 2e-3)
+    # all saved: nothing is predicted again
+    assert train.predict_cases(runs, local, cases, folder, save_member_softmax=True)['seconds'] == {}
+    # one run: the same labels as its own evaluation of a split case, and the same scores
+    one = tmp_path / 'one'
+    train.predict_cases(runs[:1], local, ['S2'], one)
+    assert not (one / 'ensemble').exists()
+    with np.load(one / 'm1_seed1' / 'S2.npz') as f, np.load(runs[0] / 'predictions' / 'test' / 'S2.npz') as g:
+        assert np.array_equal(f['labels'], g['labels']) and 'softmax' not in f
+    s = train.score_cases(one / 'm1_seed1', local, ['S2'], out=tmp_path / 'scores' / 'one.json')
+    own = json.loads((runs[0] / 'test_scores.json').read_text())
+    assert json.dumps(s['subjects']['S2']) == json.dumps(own['subjects']['S2'])
+    assert train.score_cases(one / 'm1_seed1', local, [], out=tmp_path / 'scores' / 'one.json') == s   # reused
+    per_case = train.score_cases(folder / 'ensemble', local, cases, image_voxels={'S1': 10 ** 6, 'S3': 10 ** 5})
+    assert set(per_case['subjects']) == set(cases)
+    with pytest.raises(FileNotFoundError):
+        train.score_cases(one / 'm1_seed1', local, ['S3'])

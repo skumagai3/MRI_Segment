@@ -62,14 +62,16 @@ def dataset_json(n_cases: int) -> dict:
             'release': 'BraTS 2023 adult glioma training data, cached by notebook 04'}
 
 
-def _export_case(cache: Path, images: Path, labels: Path, case: str) -> str:
+def _export_case(cache: Path, images: Path, labels: Path | None, case: str) -> str:
     import nibabel as nib
     c = msd.load_case(cache / f'{case}.npz')
     x, y = uncrop(c)
     for k in range(x.shape[-1]):
         nib.save(nib.Nifti1Image(x[..., k], c['affine']), images / f'{case}_{k:04d}.nii.gz')
-    # the label file last, so a case interrupted halfway is redone
-    nib.save(nib.Nifti1Image(y, c['affine']), labels / f'{case}.nii.gz')
+    # the label file last (or without labels, the last channel), so a case
+    # interrupted halfway is redone
+    if labels is not None:
+        nib.save(nib.Nifti1Image(y, c['affine']), labels / f'{case}.nii.gz')
     return case
 
 
@@ -108,6 +110,48 @@ def export_dataset(cache: str | Path, raw_root: str | Path, cases: list[str], wo
             report(i)
     (out / 'dataset.json').write_text(json.dumps(dataset_json(len(cases)), indent=1))
     return out
+
+
+def export_images(cache: str | Path, images: str | Path, cases: list[str], workers: int = 1) -> Path:
+    '''Write the cached cases' images, without labels, as nnU-Net's input for
+    prediction: ``images/<case>_000k.nii.gz``, one file per channel in the
+    order of ``brats21.CHANNELS`` (the order the model was trained with), on
+    the original grid with each case's affine. Cases already written are
+    skipped; ``workers`` as in :func:`export_dataset`.
+    '''
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    images = Path(images)
+    images.mkdir(parents=True, exist_ok=True)
+    last = len(CHANNELS) - 1
+    todo = [c for c in cases if not (images / f'{c}_{last:04d}.nii.gz').exists()]
+    print(f'{len(cases) - len(todo)} of {len(cases)} cases already exported; {len(todo)} to do')
+    start = time.time()
+    if workers > 1 and len(todo) > 1:
+        with ProcessPoolExecutor(workers) as pool:
+            jobs = [pool.submit(_export_case, Path(cache), images, None, c) for c in todo]
+            for i, job in enumerate(as_completed(jobs), 1):
+                job.result()
+                if i % 25 == 0 or i == len(todo):
+                    print(f'exported {i} of {len(todo)}; {_eta(i, len(todo), start)}', flush=True)
+    else:
+        for i, case in enumerate(todo, 1):
+            _export_case(Path(cache), images, None, case)
+            if i % 25 == 0 or i == len(todo):
+                print(f'exported {i} of {len(todo)}; {_eta(i, len(todo), start)}', flush=True)
+    return images
+
+
+def predict_command(images: str | Path, out: str | Path, trainer: str, plans: str, configuration: str,
+                    fold: int, device: str = 'cuda') -> list[str]:
+    '''``nnUNetv2_predict`` for the images written by :func:`export_images`
+    with one trained fold. nnU-Net's defaults are kept (mirroring test-time
+    augmentation, step size 0.5, ``checkpoint_final.pth``), as in the
+    held-out predictions at the end of its training. ``--continue_prediction``
+    skips cases already predicted, so an interrupted run resumes.
+    '''
+    return ['nnUNetv2_predict', '-i', str(images), '-o', str(out), '-d', str(DATASET_ID),
+            '-c', configuration, '-tr', trainer, '-p', plans, '-f', str(int(fold)),
+            '-device', device, '--continue_prediction']
 
 
 def preprocessed_cases(folder: str | Path) -> list[str]:

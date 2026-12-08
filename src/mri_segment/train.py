@@ -328,6 +328,116 @@ def rescore_run(out: str | Path, subjects: str = 'test', **overrides) -> dict:
     return result
 
 
+def predict_cases(runs: list[str | Path], local: str | Path, cases: list[str], folder: str | Path,
+                  save_member_softmax: bool = False) -> dict:
+    '''Predict cases that are not in the runs' own split (e.g. an external test
+    set) with each run's ``best.keras``, and average the runs' softmax outputs.
+
+    ``local`` holds the cases' arrays (``msd.to_local``). Each run predicts
+    with its own ``evaluate`` settings (crop, margin, test-time
+    augmentation). For each case, written to ``folder``:
+
+    - ``<run name>/<case>.npz``: that run's ``labels`` (uint8), and with
+      ``save_member_softmax`` its ``softmax`` (float16);
+    - with more than one run, ``ensemble/<case>.npz``: the mean of the runs'
+      softmax outputs (``softmax``, float16) and its argmax (``labels``).
+      Averaging the softmax outputs of the five fold models is the usual way
+      a cross-validation ensemble is formed (as in nnU-Net); the mean of
+      softmax outputs is not a calibrated probability any more than each of
+      them is.
+
+    Arrays are on each case's brain box, as for :func:`evaluate_run`. A case
+    whose files are all there is skipped, so an interrupted run resumes.
+    Returns the per-case prediction times (s) and the folder.
+    '''
+    runs, folder = [Path(r) for r in runs], Path(folder)
+    names = [r.name for r in runs]
+    if len(set(names)) != len(names):
+        raise ValueError(f'run folder names must differ: {names}')
+    members = {r.name: (json.loads((r / 'config.json').read_text())) for r in runs}
+    settings = {n: _evaluate_settings(cfg, {})[0] for n, cfg in members.items()}
+    for n in names:
+        (folder / n).mkdir(parents=True, exist_ok=True)
+    ensemble = len(runs) > 1
+    if ensemble:
+        (folder / 'ensemble').mkdir(parents=True, exist_ok=True)
+    (folder / 'settings.json').write_text(json.dumps(
+        {'runs': [str(r) for r in runs], 'evaluate': settings,
+         'save_member_softmax': save_member_softmax}, indent=1))
+
+    def done(case):
+        if any(_saved_labels(folder / n / f'{case}.npz', save_member_softmax) is None for n in names):
+            return False
+        return not ensemble or _saved_labels(folder / 'ensemble' / f'{case}.npz', True) is not None
+
+    todo = [c for c in cases if not done(c)]
+    print(f'{len(cases) - len(todo)} of {len(cases)} cases already predicted; {len(todo)} to do, '
+          f'{len(runs)} model{"s" if len(runs) > 1 else ""} each')
+    models = {}
+    times = {}
+    start = time.time()
+    for i, s in enumerate(load_subjects(local, todo)):
+        t0 = time.time()
+        x = standardize(np.asarray(s.image), s.mean, s.std)
+        total = None
+        for run_dir in runs:
+            n = run_dir.name
+            ev = settings[n]
+            if n not in models:
+                models[n] = main_output(load_model(run_dir / 'best.keras'))
+            p = predict_subject(models[n].predict_on_batch, x, crop=ev['crop'], margin=ev['margin'],
+                                batch_size=ev['batch_size'], tta=ev['tta'],
+                                divisor=2 ** (members[n]['model']['depth'] - 1))
+            arrays = {'labels': p.argmax(-1).astype(np.uint8)}
+            if save_member_softmax:
+                arrays['softmax'] = p.astype(np.float16)
+            np.savez_compressed(folder / n / f'{s.case}.npz', **arrays)
+            total = p.astype(np.float64) if total is None else total + p
+        if ensemble:
+            mean = total / len(runs)
+            np.savez_compressed(folder / 'ensemble' / f'{s.case}.npz',
+                                labels=mean.argmax(-1).astype(np.uint8), softmax=mean.astype(np.float16))
+        times[s.case] = time.time() - t0
+        print(f'{i + 1} of {len(todo)}: {s.case} in {times[s.case]:.1f} s; {_eta(i + 1, len(todo), start)}',
+              flush=True)
+    return {'seconds': times, 'folder': str(folder)}
+
+
+def score_cases(folder: str | Path, local: str | Path, cases: list[str], out: str | Path | None = None,
+                empty: str = 'brats', image_voxels: int | dict = IMAGE_VOXELS) -> dict:
+    '''Score saved predictions (``<folder>/<case>.npz``, key ``labels``)
+    against the cases' reference labels in ``local`` (``msd.to_local``).
+
+    The same scores as :func:`rescore_run` (per label, per region, and
+    lesion-wise as an auxiliary metric), and the same file layout, with
+    ``image_voxels`` either one number or one per case (the uncropped image
+    size, for specificity). Saved to ``out`` if given; an existing file is
+    read instead of scoring again. Raises if any case has no saved prediction.
+    '''
+    if out is not None and Path(out).exists():
+        return json.loads(Path(out).read_text())
+    folder = Path(folder)
+    missing = [c for c in cases if not (folder / f'{c}.npz').exists()]
+    if missing:
+        raise FileNotFoundError(f'{len(missing)} of {len(cases)} cases have no saved prediction in '
+                                f'{folder}, e.g. {missing[:3]}')
+    per_subject = {}
+    start = time.time()
+    for i, s in enumerate(load_subjects(local, cases)):
+        voxels = image_voxels[s.case] if isinstance(image_voxels, dict) else image_voxels
+        pred = _saved_labels(folder / f'{s.case}.npz', False)
+        per_subject[s.case] = _score_subject(pred, np.asarray(s.labels),
+                                             {'empty': empty, 'image_voxels': voxels})
+        if (i + 1) % 25 == 0 or i + 1 == len(cases):
+            print(f'scored {i + 1} of {len(cases)}; {_eta(i + 1, len(cases), start)}', flush=True)
+    result = {'settings': {'empty': empty, 'image_voxels': image_voxels},
+              'summary': summarize(per_subject), 'subjects': per_subject}
+    if out is not None:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text(json.dumps(result, indent=1))
+    return result
+
+
 def _evaluate_settings(cfg: dict, overrides: dict) -> tuple[dict, str]:
     '''A run's evaluate settings with defaults and overrides, and the file name suffix.'''
     ev = {**DEFAULTS['evaluate'], **cfg['evaluate']}

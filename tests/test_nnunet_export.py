@@ -165,3 +165,17 @@ def test_score_fold(cache, tmp_path):
     assert r['predicted_outside_box'] == {'BraTS2021_00000': 0, 'BraTS2021_00001': 1}
     assert nx.score_fold(preds, cache, [], out=tmp_path / 'scores.json') == json.loads(
         (tmp_path / 'scores.json').read_text())
+
+
+def test_export_images(cache, tmp_path):
+    images = nx.export_images(cache, tmp_path / 'imagesTs', cases()[:3], workers=2)
+    assert len(list(images.glob('*.nii.gz'))) == 12 and not (tmp_path / 'labelsTr').exists()
+    c = msd.load_case(cache / 'BraTS2021_00001.npz')
+    x = nib.load(images / 'BraTS2021_00001_0002.nii.gz')
+    assert np.array_equal(np.asarray(x.dataobj)[4:24, 3:27, 5:23], c['image'][..., 2])
+    assert np.allclose(x.affine, c['affine'])
+    nx.export_images(cache, images, cases()[:4])                 # only the fourth is written
+    assert len(list(images.glob('*.nii.gz'))) == 16
+    cmd = nx.predict_command(images, tmp_path / 'out', 'nnUNetTrainer_250epochs', 'nnUNetPlans', '3d_fullres', 0)
+    assert cmd[0] == 'nnUNetv2_predict' and cmd[cmd.index('-d') + 1] == '137' and cmd[cmd.index('-f') + 1] == '0'
+    assert '--continue_prediction' in cmd and cmd[cmd.index('-device') + 1] == 'cuda'
