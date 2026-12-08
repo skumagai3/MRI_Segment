@@ -3,15 +3,15 @@
 3D brain tumor segmentation in multimodal MRI, with a 3D U-Net in Keras.
 This is a work in progress.
 
-## Why
+## Why I'm interested in this
 
-My PhD was [DeepVoid](https://github.com/skumagai3/deepvoid), a 3D U-Net
-that labels every cell of a cosmological simulation as void, wall, filament
-or halo (Kumagai et al. 2026). Segmenting brain tumors in MRI is a very
-similar problem: a 3D volume where every voxel gets one of four classes.
+Medical image segmentation is a direct and impactful application of what I
+know about computer vision. My PhD was
+[DeepVoid](https://github.com/skumagai3/deepvoid), a 3D U-Net that labels
+every cell of a cosmological simulation as void, wall, filament or halo
+(Kumagai et al. 2026). Segmenting brain tumors in MRI is a very similar
+problem: a 3D volume where every voxel gets one of four classes.
 
-I'm really interested in medical image segmentation because it's such a
-direct and impactful application of what I know about computer vision.
 This repo is me bringing DeepVoid to it. The U-Net, loss and training tools
 are imported from DeepVoid, and the code here adds what MRI data needs:
 many subjects of different sizes, four MRI channels per subject, and the
@@ -19,10 +19,81 @@ scores the BraTS challenges use.
 
 ## Status
 
-The data notebook has run on the full dataset, and the first training runs
-have finished. Their results are below and are preliminary.
+The model has been trained and tested on two datasets: the brain tumor task
+of the Medical Segmentation Decathlon, and the BraTS 2021 training data. On
+BraTS 2021 it was compared with nnU-Net (Isensee et al. 2021) on exactly the
+same cross-validation fold. All results are preliminary: one seed per setup,
+and on BraTS 2021 only the first of five folds so far.
 
-## Preliminary results
+## BraTS 2021: this U-Net and nnU-Net on the same fold
+
+The data are the 1,251 labelled training cases of BraTS 2021 (Baid et al.
+2021). I used them as distributed in the BraTS 2023 adult glioma (GLI)
+training release on Synapse, and matched each case to its BraTS 2021 id with
+the mapping file in that release (`notebooks/04_brats21_data.ipynb`).
+
+The folds are nnU-Net's default 5-fold cross-validation (case ids sorted,
+then scikit-learn's `KFold(n_splits=5, shuffle=True, random_state=12345)`),
+applied to the BraTS 2021 ids. These are the folds nnU-Net makes for this
+data by itself, and both models below use them: nnU-Net v2 through its
+`splits_final.json` (`notebooks/05_nnunet_brats21.ipynb`), this U-Net
+through `notebooks/07_unet_brats21.ipynb`. The folds split cases, not
+patients. 118 patients appear to have two scans in the data (ids ending in
+-000 and -001, with the same patient number; I infer this from the naming,
+it isn't stated in the data description), and in fold 0, 39 of the 251
+held-out cases have the patient's other scan in the training part.
+
+Fold 0, 251 held-out cases, mean over cases (median in brackets):
+
+| | WT Dice | TC Dice | ET Dice | Mean Dice |
+|---|---|---|---|---|
+| This repo | 0.915 (0.947) | 0.877 (0.951) | 0.825 (0.918) | 0.872 |
+| nnU-Net v2, 3D full resolution, 250 epochs | 0.937 (0.959) | 0.920 (0.965) | 0.861 (0.938) | 0.906 |
+
+| | WT HD95 (mm) | TC HD95 (mm) | ET HD95 (mm) |
+|---|---|---|---|
+| This repo | 7.78 (2.45) | 13.0 (1.41) | 18.6 (1.00) |
+| nnU-Net v2, 250 epochs | 5.51 (2.00) | 4.48 (1.00) | 13.1 (1.00) |
+
+HD95 is computed as in the BraTS legacy metric code: when a region is empty
+in the prediction or the reference but not both, it is 374 mm. nnU-Net scores
+higher in every region, by 0.022 (WT), 0.043 (TC) and 0.037 (ET) in mean
+Dice, and on most individual cases. The medians are closer than the means:
+most of the difference comes from a small number of cases where this U-Net
+fails badly, for example 4 cases where it predicts no tumor core at all.
+Cases whose patient has another scan in training score higher for both
+models (this repo 0.880, nnU-Net 0.926 mean Dice, over 39 cases) than the
+other 212 (0.871 and 0.903).
+
+The two models were trained very differently:
+
+- nnU-Net: 250 epochs of 250 steps with batches of 2 × 128³ crops, about
+  62,500 steps, keeping the last epoch. Its default is 1,000 epochs; I
+  shortened it to save compute. The published 5-fold result for nnU-Net
+  with its default settings on these 1,251 cases is 0.912 mean Dice
+  (Isensee et al. 2024).
+- This repo: batches of 8 × 96³ crops, 200 steps per epoch, a 50-epoch
+  cosine schedule and early stopping after 10 epochs without improvement.
+  The epoch kept is picked on 50 of the fold's training cases (5%, drawn by
+  patient), so the held-out cases are used only for the final scores.
+  Training stopped after 27 epochs, about 5,400 steps, and kept epoch 21.
+
+So this U-Net got to within 0.034 of nnU-Net's mean Dice with about a
+twelfth of the training steps and about a seventh of the crop voxels,
+because early stopping ended it after 27 epochs. In wall-clock time it
+trained for 51 minutes on an NVIDIA L4; nnU-Net trained for about 12 hours
+on an NVIDIA T4 (about 175 s per epoch). For the same GPU: my Decathlon runs
+used the same network, crops, batches, steps per epoch and validation, and
+took 353 to 357 s per epoch on a T4 (three runs of 43 to 75 epochs). At that
+rate the 27 epochs here would take about 2.7 hours on a T4. That is an
+estimate from other runs, not a measurement on this data.
+
+The shorter training time comes from training on fewer voxels, not from a
+faster pipeline. Per voxel, nnU-Net trained faster: seeing as many crop
+voxels as nnU-Net did would take this U-Net about 185 epochs, or about
+18 hours on a T4 at the same rate.
+
+## Medical Segmentation Decathlon
 
 One training run (one seed) with 96³ crops at batch 8, trained on 338
 subjects. The model from the epoch with the best validation score (epoch 50
@@ -85,6 +156,9 @@ They're written for Google Colab and run top to bottom with "Run all".
 | `notebooks/01_data.ipynb` | Downloads the data, caches each subject cropped to the brain on Google Drive, finds repeated scans, splits the cases into train, validation and test, and plots the data |
 | `notebooks/02_smoke.ipynb` | A short training on 8 subjects to check that everything runs, and to time it |
 | `notebooks/03_crop_comparison.ipynb` | Compares 96³ crops at batch 8 (DeepVoid's default) with 128³ crops at batch 2 (nnU-Net's choice for this dataset) |
+| `notebooks/04_brats21_data.ipynb` | Downloads BraTS 2021 from Synapse, caches each case on Google Drive, checks for duplicate scans and makes the folds |
+| `notebooks/05_nnunet_brats21.ipynb` | Trains and scores nnU-Net v2 on the same folds |
+| `notebooks/07_unet_brats21.ipynb` | Trains this U-Net on the BraTS 2021 folds and compares it with nnU-Net |
 
 ## Data
 
@@ -93,15 +167,16 @@ The brain tumor task of the Medical Segmentation Decathlon
 four MRI channels (FLAIR, T1w, T1gd, T2w) and labels for edema,
 non-enhancing tumor and enhancing tumor. The cases come from the BraTS 2016
 and 2017 challenges, so the BraTS papers are cited below too, as the BraTS
-2017 data page asks.
+2017 data page asks. Its folds above are nnU-Net's default 5-fold split of
+these 484 cases (nnU-Net v1, rebuilt from its code).
+
+The BraTS 2021 training data (Baid et al. 2021): 1,251 labelled cases with
+the same four channels and labels for edema, necrotic tumor core and
+enhancing tumor, downloaded from Synapse under the BraTS data terms.
 
 ## Future work
 
-Train and test on the BraTS 2021 data (Baid et al. 2021). It's larger than
-this task, with 1,251 labelled training cases, and every case's labels were
-reviewed by neuroradiologists for 2021. Access is through a Synapse
-registration, and the validation labels are hidden, so validation scores come
-from the challenge's online evaluation.
+Train and score this U-Net on BraTS 2021 folds 1 to 4.
 
 ## References
 
@@ -149,6 +224,9 @@ used here come from these, as the notebooks say where they're used):
 - Isensee, F., Jaeger, P. F., Full, P. M., Vollmuth, P., Maier-Hein, K. H.
   2020, nnU-Net for Brain Tumor Segmentation,
   [arXiv:2011.00848](https://arxiv.org/abs/2011.00848)
+- Isensee, F., Wald, T., Ulrich, C., et al. 2024, nnU-Net Revisited: A
+  Call for Rigorous Validation in 3D Medical Image Segmentation,
+  [arXiv:2404.09556](https://arxiv.org/abs/2404.09556)
 
 DeepVoid:
 
@@ -161,4 +239,4 @@ DeepVoid:
 
 ## License
 
-MIT. The data are under their own license (CC-BY-SA 4.0).
+MIT. The data are under their own licenses and terms.
