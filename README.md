@@ -22,8 +22,9 @@ scores the BraTS challenges use.
 The model has been trained and tested on two datasets: the brain tumor task
 of the Medical Segmentation Decathlon, and the BraTS 2021 training data. On
 BraTS 2021 it was compared with nnU-Net (Isensee et al. 2021) on exactly the
-same cross-validation fold. All results are preliminary: one seed per setup,
-and on BraTS 2021 only the first of five folds so far.
+same cross-validation fold. All results are preliminary: one seed per setup.
+On BraTS 2021 this U-Net has been trained and scored on all five folds, and
+nnU-Net on the first fold only.
 
 ## BraTS 2021: this U-Net and nnU-Net on the same fold
 
@@ -93,6 +94,36 @@ faster pipeline. Per voxel, nnU-Net trained faster: seeing as many crop
 voxels as nnU-Net did would take this U-Net about 185 epochs, or about
 18 hours on a T4 at the same rate.
 
+## BraTS 2021: all five folds
+
+![Two held-out cases of fold 0: FLAIR, T1gd, the reference labels, this U-Net's prediction and nnU-Net's](docs/images/example_best_and_median_fold0.png)
+
+Top: the fold-0 case this U-Net scores best on. Bottom: its median case, so
+half of the cases look worse than this. Both are shown at the axial slice
+with the most tumor.
+
+Over all five folds, each case scored by the model that didn't train on it:
+
+| Fold | Cases | WT Dice | TC Dice | ET Dice | Mean Dice |
+|---|---|---|---|---|---|
+| 0 | 251 | 0.915 | 0.877 | 0.825 | 0.872 |
+| 1 | 250 | 0.917 | 0.880 | 0.843 | 0.880 |
+| 2 | 250 | 0.915 | 0.893 | 0.838 | 0.882 |
+| 3 | 250 | 0.927 | 0.901 | 0.876 | 0.902 |
+| 4 | 250 | 0.926 | 0.885 | 0.840 | 0.883 |
+| All | 1,251 | 0.920 | 0.887 | 0.844 | 0.884 |
+
+The mean Dice is 0.884. For comparison, nnU-Net's published 5-fold result on
+the same cases is 0.912 (Isensee et al. 2024), with 1,000 epochs of training
+against at most 50 here.
+
+The mean is pulled down by a few dozen cases where the model does badly
+(the median case scores well above the mean). In some the model misses a
+small tumor core and calls it edema, in a few it misses the tumor almost
+entirely, and in others it predicts enhancing tumor where the reference has
+none. Section 6 of `notebooks/07_unet_brats21.ipynb` lists these cases and
+shows each one.
+
 ## Medical Segmentation Decathlon
 
 One training run (one seed) with 96³ crops at batch 8, trained on 338
@@ -158,7 +189,7 @@ They're written for Google Colab and run top to bottom with "Run all".
 | `notebooks/03_crop_comparison.ipynb` | Compares 96³ crops at batch 8 (DeepVoid's default) with 128³ crops at batch 2 (nnU-Net's choice for this dataset) |
 | `notebooks/04_brats21_data.ipynb` | Downloads BraTS 2021 from Synapse, caches each case on Google Drive, checks for duplicate scans and makes the folds |
 | `notebooks/05_nnunet_brats21.ipynb` | Trains and scores nnU-Net v2 on the same folds |
-| `notebooks/07_unet_brats21.ipynb` | Trains this U-Net on the BraTS 2021 folds and compares it with nnU-Net |
+| `notebooks/07_unet_brats21.ipynb` | Trains this U-Net on the BraTS 2021 folds, compares it with nnU-Net and plots the cases it does worst on |
 
 ## Data
 
@@ -173,10 +204,6 @@ these 484 cases (nnU-Net v1, rebuilt from its code).
 The BraTS 2021 training data (Baid et al. 2021): 1,251 labelled cases with
 the same four channels and labels for edema, necrotic tumor core and
 enhancing tumor, downloaded from Synapse under the BraTS data terms.
-
-## Future work
-
-Train and score this U-Net on BraTS 2021 folds 1 to 4.
 
 ## References
 
