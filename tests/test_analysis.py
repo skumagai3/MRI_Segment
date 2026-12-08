@@ -112,6 +112,10 @@ def test_plot_cases(tmp_path):
                         {'BraTS-GLI-00001-000': row}, focus={'BraTS-GLI-00001-000': 'ET'},
                         path=tmp_path / 'e.png')
     assert (tmp_path / 'e.png').stat().st_size > 0
+    analysis.plot_cases(['BraTS-GLI-00001-000'], cache, {'BraTS-GLI-00001-000': tmp_path / 'ours.npz'},
+                        {'BraTS-GLI-00001-000': None}, {'BraTS-GLI-00001-000': row}, compact=True,
+                        path=tmp_path / 'f.png')
+    assert (tmp_path / 'f.png').stat().st_size > 0
     assert analysis._focus_slice([np.zeros((3, 3, 5), bool)]) == 2
 
 

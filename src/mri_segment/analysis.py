@@ -270,7 +270,8 @@ def _focus_slice(masks: list[np.ndarray]) -> int:
 def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path], nnunet: dict[str, str | Path | None],
                table: dict[str, dict], focus: dict[str, str] | None = None, path: str | Path | None = None,
                channels=('FLAIR', 'T1gd'), row_labels: dict[str, str] | None = None,
-               title: str = 'Held-out cases: MRI channels, reference labels and predictions at one axial slice') -> None:
+               title: str = 'Held-out cases: MRI channels, reference labels and predictions at one axial slice',
+               compact: bool = False, scale_bar_mm: float = 50) -> None:
     '''For each case, one row: two MRI channels, the reference labels, ours and nnU-Net's.
 
     ``ours`` maps a case to its saved prediction (``.npz``, on the brain box),
@@ -280,6 +281,11 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
     together have the most of the region ``focus[case]`` (WT by default).
     ``row_labels`` adds a line above a case's name at the left of its row
     (e.g. its rank); ``title`` is the figure title.
+
+    With ``compact``, a version for a README: narrower gaps between the
+    panels, no intensity colorbars (the intensities are in arbitrary units)
+    and no axis ticks, with a scale bar of ``scale_bar_mm`` (mm) in each
+    row's first panel instead. All panels of a row share the same scale.
     '''
     import nibabel as nib
     from matplotlib.colors import ListedColormap
@@ -289,7 +295,8 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
     plt = _plt()
     focus = focus or {}
     cmap = ListedColormap(LABEL_COLORS)
-    fig, axes = plt.subplots(len(cases), 5, figsize=(23, 4.4 * len(cases)), squeeze=False)
+    size = (16.5, 3.9 * len(cases)) if compact else (23, 4.4 * len(cases))
+    fig, axes = plt.subplots(len(cases), 5, figsize=size, squeeze=False)
     for row, case in zip(axes, cases):
         c = msd.load_case(Path(cache) / f'{case}.npz')
         x, y, box = c['image'], c['labels'], c['box']
@@ -310,7 +317,8 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
             img = x[:, :, z, msd.CHANNELS.index(ch)].astype(np.float32)
             vmax = np.percentile(img[brain], 99.5) if brain.any() else 1
             im = row[k].imshow(img.T, origin='lower', cmap='gray', vmin=0, vmax=vmax, extent=extent)
-            fig.colorbar(im, ax=row[k], fraction=0.046, pad=0.02, label='intensity (arbitrary units)')
+            if not compact:
+                fig.colorbar(im, ax=row[k], fraction=0.046, pad=0.02, label='intensity (arbitrary units)')
             row[k].set_title(f'{ch}', fontsize=10)
         flair = x[:, :, z, 0].astype(np.float32)
         vmax = np.percentile(flair[brain], 99.5) if brain.any() else 1
@@ -338,14 +346,25 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
                 panel_title += '\nvoxels ' + ', '.join(f'{r} {t[f"reference_{r}"]}' for r in REGIONS)
             ax.set_title(panel_title, fontsize=10)
         label = f'{row_labels[case]}\n' if row_labels and case in row_labels else ''
-        row[0].set_ylabel(f'{label}{case}\nfold {t["fold"]}, z = {box[2][0] + z} mm\ny (mm)')
-        for ax in row:
-            ax.set_xlabel('x (mm)')
+        if compact:
+            row[0].set_ylabel(f'{label}{case}\nfold {t["fold"]}, axial slice z = {box[2][0] + z} mm')
+            for ax in row:
+                ax.set_xticks([])
+                ax.set_yticks([])
+            x0, y0 = extent[0] + 6, extent[2] + 6
+            row[0].plot([x0, x0 + scale_bar_mm], [y0, y0], color='w', lw=3, solid_capstyle='butt')
+            row[0].text(x0 + scale_bar_mm / 2, y0 + 3, f'{scale_bar_mm:g} mm', color='w', ha='center',
+                        va='bottom', fontsize=9)
+        else:
+            row[0].set_ylabel(f'{label}{case}\nfold {t["fold"]}, z = {box[2][0] + z} mm\ny (mm)')
+            for ax in row:
+                ax.set_xlabel('x (mm)')
     axes[0][-1].legend(handles=[Patch(color=LABEL_COLORS[i], label=brats21.LABELS[i]) for i in (1, 2, 3)],
                        loc='upper left', bbox_to_anchor=(1.02, 1), borderaxespad=0, fontsize=9,
                        title='labels (over FLAIR)')
     fig.suptitle(title)
-    fig.tight_layout(rect=(0, 0, 1, 1 - 0.3 / fig.get_figheight()))   # room for the title above the first row
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.3 / fig.get_figheight()),   # room for the title above the first row
+                     w_pad=0.3 if compact else None)
     if path:
         fig.savefig(path, dpi=110, bbox_inches='tight')
     plt.show()
