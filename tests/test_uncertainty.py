@@ -181,3 +181,57 @@ def test_evaluate_run_softmax_from_saved_predictions(local, tmp_path):
     # A second call finds everything done.
     again = unc.evaluate_run(out, 'softmax')
     assert again['subjects'] == json.loads((out / 'test_uncertainty_softmax.json').read_text())['subjects']
+
+
+def tiny_run(local, tmp_path):
+    '''A run folder with an untrained small network, as train.run would leave it.'''
+    from mri_segment import models
+
+    out = tmp_path / 'run'
+    out.mkdir()
+    split = tmp_path / 'split_run.json'
+    cases = sorted(json.loads((local / 'stats.json').read_text()))
+    split.write_text(json.dumps({'version': 2, 'subjects': {'train': [], 'val': [], 'test': cases}}))
+    (out / 'config.json').write_text(json.dumps({
+        'data': {'local': str(local), 'split': str(split)}, 'model': {'depth': 3},
+        'evaluate': {'crop': [32, 32, 32], 'margin': 4, 'batch_size': 2, 'tta': 'none'}}))
+    models.build({'depth': 3, 'base_filters': 4}).save(out / 'best.keras')
+    return out, cases
+
+
+def test_saved_flips_score_like_scoring_on_the_spot(local, tmp_path):
+    out, cases = tiny_run(local, tmp_path)
+    direct = unc.evaluate_run(out, 'flips', name='direct')
+    saved = unc.save_flips(out)
+    assert saved == cases and unc.save_flips(out) == []          # a second call has nothing to do
+    with np.load(unc.flips_folder(out) / f'{cases[0]}.npz') as z:
+        assert z['mean'].dtype == np.float16 and z['labels'].dtype == np.uint8
+        assert set(z.files) == {'labels', 'mean', 'expected_WT', 'expected_TC', 'expected_ET'}
+    later = unc.score_saved(out, 'flips', save_maps=[cases[0]])
+    for c in cases:
+        for r in REGIONS:
+            a, b = direct['subjects'][c]['regions'][r], later['subjects'][c]['regions'][r]
+            assert b['dice'] == a['dice']                         # same argmax of the float32 mean
+            assert b['score'] == pytest.approx(a['score'], abs=0.01)   # float16 rounding of u
+            assert b['ece'] == pytest.approx(a['ece'], abs=0.01)
+        assert later['subjects'][c]['source'] == 'saved flips'
+    assert (out / 'uncertainty_maps' / 'flips' / f'{cases[0]}.npz').exists()
+
+
+def test_saved_measures_match_measures():
+    members = [random_scores((4, 5, 6), k) for k in range(8)]
+    m = unc.measures(members)
+    s = unc.saved_measures(m['mean'], {r: m['regions'][r]['expected'] for r in REGIONS}, 8)
+    for r in REGIONS:
+        for k in ('score', 'predictive', 'expected', 'mutual_information'):
+            np.testing.assert_allclose(s['regions'][r][k], m['regions'][r][k], atol=1e-6)
+    one = unc.saved_measures(members[0])
+    np.testing.assert_allclose(one['regions']['WT']['mutual_information'], 0)
+
+
+def test_score_saved_skips_what_is_not_saved(local, tmp_path):
+    out, cases = tiny_run(local, tmp_path)
+    unc.save_flips(out, cases=cases[:1])
+    r = unc.score_saved(out, 'flips')
+    assert list(r['subjects']) == cases[:1]
+    assert unc.score_saved(out, 'softmax')['subjects'] == {}   # no saved predictions at all

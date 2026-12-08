@@ -344,10 +344,61 @@ def _saved_softmax(out: Path, subjects: str, case: str) -> tuple[np.ndarray, np.
         return np.asarray(z['softmax'], np.float32), np.asarray(z['labels'], np.uint8)
 
 
+def _score_loop(out: Path, cfg: dict, subjects: str, cases: list[str] | None, path: Path,
+                settings: dict, get: Callable, save_maps: Iterable[str], maps_name: str,
+                bins: int) -> dict:
+    '''Score subjects one at a time, saving the json after each; ``get(subject)``
+    returns (measures, segmentation, source) or None to skip the subject.'''
+    from .sampler import load_subjects
+    from .train import read_split
+
+    split = read_split(cfg['data']['split'])
+    todo_cases = list(split[subjects]) if cases is None else list(cases)
+    result = json.loads(path.read_text()) if path.exists() else {'subjects': {}}
+    result['settings'] = settings
+    done = result['subjects']
+    todo = [c for c in todo_cases if c not in done]
+    print(f'{len(todo_cases) - len(todo)} of {len(todo_cases)} subjects already done; {len(todo)} to do')
+    save_maps, skipped, start = set(save_maps), [], time.time()
+    for i, s in enumerate(load_subjects(cfg['data']['local'], todo)):
+        got = get(s)
+        if got is None:
+            skipped.append(s.case)
+            continue
+        m, pred, source = got
+        brain = (np.asarray(s.image) != 0).any(-1)
+        done[s.case] = subject_result(m, np.asarray(s.labels), brain, bins=bins, pred=pred)
+        done[s.case]['source'] = source
+        if s.case in save_maps:
+            folder = out / 'uncertainty_maps' / maps_name
+            folder.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(folder / f'{s.case}.npz', labels=pred,
+                                **{f'u_{r}': qubrats_map(v['predictive']).astype(np.float16)
+                                   for r, v in m['regions'].items()},
+                                **{f'mi_{r}': v['mutual_information'].astype(np.float16)
+                                   for r, v in m['regions'].items()})
+        result['summary'] = summarize(done)
+        tmp = path.with_name(path.name + '.tmp')
+        tmp.write_text(json.dumps(result, indent=1))
+        tmp.replace(path)
+        sc = done[s.case]['regions']
+        print(f'{i + 1} of {len(todo)}: {s.case} ' + ', '.join(
+            f"{r} Dice {v['dice']:.3g} QU-BraTS {v['score']:.3g}" for r, v in sc.items())
+            + f'; {_eta(i + 1, len(todo), start)}', flush=True)
+    if skipped:
+        print(f'{len(skipped)} subjects have nothing saved to score and were skipped, e.g. {skipped[:3]}')
+    if done and 'summary' not in result:
+        result['summary'] = summarize(done)
+    return result
+
+
 def evaluate_run(out: str | Path, method: str = 'flips', subjects: str = 'test',
                  cases: list[str] | None = None, name: str | None = None,
                  save_maps: Iterable[str] = (), bins: int = 20) -> dict:
     '''Uncertainty of a run's predictions on one split part, scored per subject.
+
+    Predicts and scores in one go, so with ``'flips'`` the scoring runs on the
+    GPU runtime too; :func:`save_flips` and :func:`score_saved` split the two.
 
     method:
         ``'softmax'``: one plain pass (T = 1, so I = 0 and E = H). Read from
@@ -369,65 +420,148 @@ def evaluate_run(out: str | Path, method: str = 'flips', subjects: str = 'test',
     skipped, so an interrupted run continues where it stopped. The run's
     ``evaluate`` settings (crop, margin, batch size) are used for prediction.
     '''
-    from .sampler import load_subjects, standardize
-    from .train import read_split
+    from .sampler import standardize
 
     if method not in METHODS:
         raise ValueError(f'method must be one of {METHODS}, not {method!r}')
     out = Path(out)
     cfg = json.loads((out / 'config.json').read_text())
     ev = cfg['evaluate']
-    split = read_split(cfg['data']['split'])
-    todo_cases = list(split[subjects]) if cases is None else list(cases)
-    path = out / f'{subjects}_uncertainty_{name or method}.json'
-    result = json.loads(path.read_text()) if path.exists() else {'subjects': {}}
-    result['settings'] = {'method': method, 'subjects': subjects, 'bins': bins,
-                          'crop': ev['crop'], 'margin': ev['margin'],
-                          'segmentation': 'saved labels where read from saved predictions, '
-                                          'otherwise the argmax of the mean over members'}
-    done = result['subjects']
-    todo = [c for c in todo_cases if c not in done]
-    print(f'{len(todo_cases) - len(todo)} of {len(todo_cases)} subjects already done; {len(todo)} to do')
-    save_maps = set(save_maps)
-    model, start = None, time.time()
-    for i, s in enumerate(load_subjects(cfg['data']['local'], todo)):
-        truth = np.asarray(s.labels)
-        image = np.asarray(s.image)
-        brain = (image != 0).any(-1)
+    model = []
+
+    def get(s):
         saved = _saved_softmax(out, subjects, s.case) if method == 'softmax' else None
         if saved is not None:
-            m = measures([saved[0]])
-        else:
-            if model is None:
-                from deepvoid.models import main_output
-                from .models import load_model
-                model = main_output(load_model(out / 'best.keras'))
-            x = standardize(image, s.mean, s.std)
-            members = [model.predict_on_batch] if method == 'softmax' else flip_members(model.predict_on_batch)
-            m = predict_members(members, x, crop=ev['crop'], margin=ev['margin'],
-                                batch_size=ev['batch_size'], divisor=2 ** (cfg['model']['depth'] - 1))
-        pred = saved[1] if saved is not None else m['mean'].argmax(-1).astype(np.uint8)
-        done[s.case] = subject_result(m, truth, brain, bins=bins, pred=pred)
-        done[s.case]['source'] = 'saved softmax' if saved is not None else 'predicted'
-        if s.case in save_maps:
-            folder = out / 'uncertainty_maps' / (name or method)
-            folder.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(folder / f'{s.case}.npz', labels=pred,
-                                **{f'u_{r}': qubrats_map(v['predictive']).astype(np.float16)
-                                   for r, v in m['regions'].items()},
-                                **{f'mi_{r}': v['mutual_information'].astype(np.float16)
-                                   for r, v in m['regions'].items()})
-        result['summary'] = summarize(done)
-        tmp = path.with_name(path.name + '.tmp')
-        tmp.write_text(json.dumps(result, indent=1))
-        tmp.replace(path)
-        sc = done[s.case]['regions']
-        print(f'{i + 1} of {len(todo)}: {s.case} ' + ', '.join(
-            f"{r} Dice {v['dice']:.3g} QU-BraTS {v['score']:.3g}" for r, v in sc.items())
-            + f'; {_eta(i + 1, len(todo), start)}', flush=True)
-    if done and 'summary' not in result:
-        result['summary'] = summarize(done)
-    return result
+            return measures([saved[0]]), saved[1], 'saved softmax'
+        if not model:
+            model.append(_load_best(out))
+        x = standardize(np.asarray(s.image), s.mean, s.std)
+        fn = model[0].predict_on_batch
+        m = predict_members([fn] if method == 'softmax' else flip_members(fn), x, crop=ev['crop'],
+                            margin=ev['margin'], batch_size=ev['batch_size'],
+                            divisor=2 ** (cfg['model']['depth'] - 1))
+        return m, m['mean'].argmax(-1).astype(np.uint8), 'predicted'
+
+    settings = {'method': method, 'subjects': subjects, 'bins': bins,
+                'crop': ev['crop'], 'margin': ev['margin'],
+                'segmentation': 'saved labels where read from saved predictions, '
+                                'otherwise the argmax of the mean over members'}
+    return _score_loop(out, cfg, subjects, cases, out / f'{subjects}_uncertainty_{name or method}.json',
+                       settings, get, save_maps, name or method, bins)
+
+
+def _load_best(out: Path):
+    from deepvoid.models import main_output
+    from .models import load_model
+    return main_output(load_model(out / 'best.keras'))
+
+
+def flips_folder(out: str | Path, subjects: str = 'test') -> Path:
+    '''Where :func:`save_flips` puts its files: ``<run>/uncertainty/flips/<subjects>``.'''
+    return Path(out) / 'uncertainty' / 'flips' / subjects
+
+
+def save_flips(out: str | Path, subjects: str = 'test', cases: list[str] | None = None,
+               regions: dict = REGIONS) -> list[str]:
+    '''Predict each subject with the 8 axis flips and save what scoring needs, nothing scored.
+
+    For each subject, ``<flips_folder>/<case>.npz`` holds
+
+    - ``labels``: uint8 (X, Y, Z), the argmax of the float32 mean over the 8 flips;
+    - ``mean``: float16 (X, Y, Z, classes), that mean of the softmax outputs;
+    - ``expected_<region>``: float16 (X, Y, Z), the mean over the flips of each
+      member's binary entropy for the region (nats).
+
+    With these, :func:`score_saved` gets the region scores, the predictive
+    entropy and the mutual information on a CPU runtime, the same as scoring
+    on the spot up to float16 rounding. Subjects already saved are skipped.
+    Returns the cases saved in this call.
+    '''
+    from .sampler import load_subjects, standardize
+    from .train import read_split
+
+    out = Path(out)
+    cfg = json.loads((out / 'config.json').read_text())
+    ev = cfg['evaluate']
+    folder = flips_folder(out, subjects)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'settings.json').write_text(json.dumps({'method': 'flips', 'members': 8, **ev}, indent=1))
+    wanted = list(read_split(cfg['data']['split'])[subjects]) if cases is None else list(cases)
+    todo = [c for c in wanted if not (folder / f'{c}.npz').exists()]
+    print(f'{len(wanted) - len(todo)} of {len(wanted)} subjects already saved; {len(todo)} to do')
+    model, start = None, time.time()
+    for i, s in enumerate(load_subjects(cfg['data']['local'], todo)):
+        if model is None:
+            model = _load_best(out)
+        x = standardize(np.asarray(s.image), s.mean, s.std)
+        m = predict_members(flip_members(model.predict_on_batch), x, regions, crop=ev['crop'],
+                            margin=ev['margin'], batch_size=ev['batch_size'],
+                            divisor=2 ** (cfg['model']['depth'] - 1))
+        tmp = folder / f'{s.case}.tmp.npz'
+        np.savez_compressed(tmp, labels=m['mean'].argmax(-1).astype(np.uint8),
+                            mean=m['mean'].astype(np.float16),
+                            **{f'expected_{r}': v['expected'].astype(np.float16)
+                               for r, v in m['regions'].items()})
+        tmp.replace(folder / f'{s.case}.npz')
+        print(f'{i + 1} of {len(todo)}: {s.case}; {_eta(i + 1, len(todo), start)}', flush=True)
+    return todo
+
+
+def saved_measures(mean: np.ndarray, expected: dict | None = None, members: int = 1,
+                   regions: dict = REGIONS) -> dict:
+    '''Region measures from a saved mean of softmax outputs and saved expected entropies.
+
+    The region score of the mean is the mean of the members' region scores
+    (a sum of classes is linear), so it, its binary entropy (H) and, with the
+    saved expected entropy E, the mutual information H - E are recovered
+    exactly. Without ``expected`` (one plain pass), E = H and I = 0.
+    '''
+    mean = np.asarray(mean, np.float32)
+    out = {'members': members, 'mean': mean, 'regions': {}}
+    for r, q in region_scores(mean, regions).items():
+        h = binary_entropy(q).astype(np.float32)
+        e = h if expected is None else np.asarray(expected[r], np.float32)
+        out['regions'][r] = {'score': q, 'predictive': h, 'expected': e,
+                             'mutual_information': np.maximum(h - e, 0.0)}
+    return out
+
+
+def score_saved(out: str | Path, method: str, subjects: str = 'test', cases: list[str] | None = None,
+                name: str | None = None, save_maps: Iterable[str] = (), bins: int = 20,
+                regions: dict = REGIONS) -> dict:
+    '''Score saved predictions on a CPU runtime: no model, no prediction.
+
+    method:
+        ``'softmax'``: the plain pass saved by the rescoring in
+        ``<run>/predictions/<subjects>`` (softmax outputs and labels, ``tta='none'``).
+        ``'flips'``: the files of :func:`save_flips`.
+
+    Subjects with nothing saved are skipped and reported. Results go to the
+    same json as :func:`evaluate_run`'s, ``<run>/<subjects>_uncertainty_<name>.json``.
+    '''
+    if method not in METHODS:
+        raise ValueError(f'method must be one of {METHODS}, not {method!r}')
+    out = Path(out)
+    cfg = json.loads((out / 'config.json').read_text())
+    folder = flips_folder(out, subjects)
+
+    def get(s):
+        if method == 'softmax':
+            saved = _saved_softmax(out, subjects, s.case)
+            if saved is None:
+                return None
+            return saved_measures(saved[0], regions=regions), saved[1], 'saved softmax'
+        f = folder / f'{s.case}.npz'
+        if not f.exists():
+            return None
+        with np.load(f) as z:
+            m = saved_measures(z['mean'], {r: z[f'expected_{r}'] for r in regions}, 8, regions)
+            return m, np.asarray(z['labels'], np.uint8), 'saved flips'
+
+    settings = {'method': method, 'subjects': subjects, 'bins': bins,
+                'segmentation': 'saved labels (argmax of the float32 mean over members)'}
+    return _score_loop(out, cfg, subjects, cases, out / f'{subjects}_uncertainty_{name or method}.json',
+                       settings, get, save_maps, name or method, bins)
 
 
 # Figures ----------------------------------------------------------------------------

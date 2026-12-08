@@ -99,3 +99,26 @@ def unpack(src: str | Path, names: list[str], dest: str | Path, workers: int = 4
     print(f'copied {len(names)} tar files ({size / 1e9:.2f} GB) in {copy_s / 60:.1f} min ({rate * 1000:.0f} MB/s), '
           f'unpacked in {(time.time() - start - copy_s) / 60:.1f} min')
     return rate
+
+
+def arrays_from_cache(cache: str | Path, arrays: str | Path, local_cache: str | Path,
+                      cases: list[str], chunk: int = 100) -> None:
+    '''``msd.to_local`` for these cases, copying their cached files from Drive first.
+
+    The cached files (``<cache>/<case>.npz``) are copied to ``local_cache`` a
+    chunk at a time, 16 at once, unpacked into ``arrays`` and deleted. Cases
+    already unpacked in ``arrays`` are skipped.
+    '''
+    from . import msd
+
+    cache, arrays, local_cache = Path(cache), Path(arrays), Path(local_cache)
+    stats_path = arrays / 'stats.json'
+    stats = json.loads(stats_path.read_text()) if stats_path.exists() else {}
+    todo = [c for c in cases if c not in stats or not (arrays / f'{c}_tumor.npz').exists()]
+    start = time.time()
+    for i in range(0, len(todo), chunk):
+        part = todo[i:i + chunk]
+        copy_files([(cache / f'{c}.npz', local_cache / f'{c}.npz') for c in part])
+        msd.to_local(local_cache, arrays, part)
+        shutil.rmtree(local_cache, ignore_errors=True)
+        print(f'{i + len(part)} of {len(todo)} cases; {_eta(i + len(part), len(todo), start)}', flush=True)
