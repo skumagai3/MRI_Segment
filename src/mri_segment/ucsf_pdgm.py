@@ -67,6 +67,12 @@ METADATA_URL = 'https://www.cancerimagingarchive.net/wp-content/uploads/UCSF-PDG
 # of the overlap (github.com/noureen83/ucsf-brats-overlap-audit, README).
 METADATA_SHA256 = 'afc1c23a0eb0597b56e603741e72f2308b4860281187cd3808e05b7a0116fd78'
 
+# TCIA's public link to the image package (images and annotations, NIfTI,
+# version 5), as given by the download button on the collection page
+# (www.cancerimagingarchive.net/collection/ucsf-pdgm/). No account is needed.
+PACKAGE_LINK = ('https://faspex.cancerimagingarchive.net/aspera/faspex?context=eyJyZXNvdXJ'
+                'jZSI6InBhY2thZ2VzIiwidHlwZSI6ImV4dGVybmFsX2Rvd25sb2FkX3BhY2thZ2UiLCJpZCI6IjEwNjUiLCJwYXNzY29kZSI6IjYxZmRlZDkzYzYzM2JhODIxNWYwZjBjMDU2YWRiNjk3Y2IwOTM4MDIiLCJwYWNrYWdlX2lkIjoiMTA2NSIsImVtYWlsIjoiaGVscEBjYW5jZXJpbWFnaW5nYXJjaGl2ZS5uZXQifQ==')
+
 # File name suffixes, in the order of msd.CHANNELS (FLAIR, T1w, T1gd, T2w), then the labels.
 FILES = ('FLAIR', 'T1', 'T1c', 'T2')
 SEG = 'tumor_segmentation'
