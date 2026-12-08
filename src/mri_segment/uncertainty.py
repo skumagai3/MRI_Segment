@@ -196,13 +196,27 @@ def reliability_curve(counts: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]
                 np.where(n > 0, np.asarray(counts['hits']) / n, np.nan), n)
 
 
-def ece(counts: dict) -> float:
-    '''Expected calibration error: sum over bins of (n_b / n) |observed fraction - mean score|.'''
+def ece(counts: dict, low: float = 0.0, high: float = 1.0) -> float:
+    '''Expected calibration error: sum over bins of (n_b / n) |observed fraction - mean score|.
+
+    With the default ``low`` and ``high`` this is the standard ECE over all
+    bins. Otherwise only the bins inside (low, high] count, and n is the
+    number of voxels in them. Most brain voxels sit in the lowest bin with
+    scores and observed fractions near 0, which makes the standard ECE small
+    whatever happens near the tumor; ``ece(counts, *INTERMEDIATE)`` leaves
+    those voxels and the near-certain tumor voxels out. That cut is ours, not
+    a published definition.
+    '''
     n = np.asarray(counts['count'], np.float64)
-    if n.sum() == 0:
+    b = np.arange(len(n))
+    keep = (b / len(n) >= low - 1e-9) & ((b + 1) / len(n) <= high + 1e-9)
+    if n[keep].sum() == 0:
         return float('nan')
-    gap = np.abs(np.asarray(counts['hits']) - np.asarray(counts['score_sum']))
-    return float(gap.sum() / n.sum())
+    gap = np.abs(np.asarray(counts['hits']) - np.asarray(counts['score_sum']))[keep]
+    return float(gap.sum() / n[keep].sum())
+
+
+INTERMEDIATE = (0.05, 0.95)   # score range of ece(counts, *INTERMEDIATE): bins 2 to 19 of 20
 
 
 def _dice(truth: np.ndarray, pred: np.ndarray) -> float:
@@ -268,7 +282,8 @@ def qubrats_scores(labels_truth: np.ndarray, labels_pred: np.ndarray, u_by_regio
         x = c['thresholds'][::-1] / 100.0
         auc = {k: _trapezoid(c[k][::-1], x) for k in ('dice', 'ftp', 'ftn')}
         out[r] = {'auc_dice': auc['dice'], 'auc_ftp': auc['ftp'], 'auc_ftn': auc['ftn'],
-                  'score': (auc['dice'] + (1 - auc['ftp']) + (1 - auc['ftn'])) / 3}
+                  'score': (auc['dice'] + (1 - auc['ftp']) + (1 - auc['ftn'])) / 3,
+                  'curves': {k: c[k].tolist() for k in ('dice', 'ftp', 'ftn')}}
     return out
 
 
@@ -287,20 +302,29 @@ def subject_result(m: dict, truth: np.ndarray, brain: np.ndarray, regions: dict 
     for r, ids in regions.items():
         t, p, mr = np.isin(truth, ids), np.isin(pred, ids), m['regions'][r]
         counts = reliability_counts(mr['score'], t, brain, bins)
+        curves = qb[r].pop('curves')
         out['regions'][r] = {
             'dice': _dice(t, p),
             **qb[r],
+            'qubrats_curves': curves,
             'mean_u_predicted': float(u[r][p].mean()) if p.any() else float('nan'),
             'mean_mutual_information_predicted':
                 float(mr['mutual_information'][p].mean()) if p.any() else float('nan'),
             'ece': ece(counts),
+            'ece_intermediate': ece(counts, *INTERMEDIATE),
             'reliability': {k: v.tolist() for k, v in counts.items()},
         }
     return out
 
 
 def summarize(per_subject: dict, regions: dict = REGIONS) -> dict:
-    '''Dataset-level ECE (from the summed bins), and mean and median of the per-subject scores.'''
+    '''Dataset-level ECE (from the summed bins), mean and median of the per-subject
+    scores, and the QU-BraTS curves' mean and quartiles over subjects at each threshold.
+
+    Works on results saved before ``ece_intermediate`` and the curves were kept:
+    the ECE is recomputed from the bins, and the curves are summarized over the
+    subjects that have them (none for older results).
+    '''
     from scipy.stats import spearmanr
 
     out = {}
@@ -308,9 +332,12 @@ def summarize(per_subject: dict, regions: dict = REGIONS) -> dict:
         rows = [s['regions'][r] for s in per_subject.values()]
         counts = None
         for row in rows:
-            counts = add_counts(counts, {k: np.asarray(v) for k, v in row['reliability'].items()})
+            row_counts = {k: np.asarray(v) for k, v in row['reliability'].items()}
+            row.setdefault('ece_intermediate', ece(row_counts, *INTERMEDIATE))
+            counts = add_counts(counts, row_counts)
         stats = {}
-        for key in ('dice', 'auc_dice', 'auc_ftp', 'auc_ftn', 'score', 'ece', 'mean_u_predicted'):
+        for key in ('dice', 'auc_dice', 'auc_ftp', 'auc_ftn', 'score', 'ece', 'ece_intermediate',
+                    'mean_u_predicted'):
             v = np.array([row[key] for row in rows], float)
             ok = np.isfinite(v)
             stats[key] = {'mean': float(v[ok].mean()) if ok.any() else None,
@@ -319,8 +346,18 @@ def summarize(per_subject: dict, regions: dict = REGIONS) -> dict:
         u = np.array([row['mean_u_predicted'] for row in rows], float)
         ok = np.isfinite(d) & np.isfinite(u)
         rho = spearmanr(u[ok], d[ok]).statistic if ok.sum() > 2 else float('nan')
+        with_curves = [row['qubrats_curves'] for row in rows if 'qubrats_curves' in row]
+        curves = {'thresholds': qubrats_thresholds().tolist(), 'n': len(with_curves)}
+        for k in ('dice', 'ftp', 'ftn'):
+            if with_curves:
+                v = np.array([c[k] for c in with_curves], float)
+                curves[k] = {'mean': v.mean(0).tolist(),
+                             'q25': np.percentile(v, 25, axis=0).tolist(),
+                             'q75': np.percentile(v, 75, axis=0).tolist()}
         out[r] = {'ece_dataset': ece(counts) if counts is not None else None,
+                  'ece_intermediate_dataset': ece(counts, *INTERMEDIATE) if counts is not None else None,
                   'reliability': {k: v.tolist() for k, v in counts.items()} if counts is not None else None,
+                  'qubrats_curves': curves,
                   'spearman_u_dice': float(rho), 'spearman_n': int(ok.sum()), **stats}
     return out
 
@@ -357,8 +394,14 @@ def _score_loop(out: Path, cfg: dict, subjects: str, cases: list[str] | None, pa
     result = json.loads(path.read_text()) if path.exists() else {'subjects': {}}
     result['settings'] = settings
     done = result['subjects']
+    old = [c for c in todo_cases if c in done
+           and not all('qubrats_curves' in v for v in done[c]['regions'].values())]
+    for c in old:
+        del done[c]
     todo = [c for c in todo_cases if c not in done]
-    print(f'{len(todo_cases) - len(todo)} of {len(todo_cases)} subjects already done; {len(todo)} to do')
+    print(f'{len(todo_cases) - len(todo)} of {len(todo_cases)} subjects already done; {len(todo)} to do'
+          + (f' ({len(old)} of them scored before the QU-BraTS curves were kept, so scored again)'
+             if old else ''))
     save_maps, skipped, start = set(save_maps), [], time.time()
     for i, s in enumerate(load_subjects(cfg['data']['local'], todo)):
         got = get(s)
@@ -566,28 +609,113 @@ def score_saved(out: str | Path, method: str, subjects: str = 'test', cases: lis
 
 # Figures ----------------------------------------------------------------------------
 
-def plot_reliability(results: dict, path: str | Path | None = None, regions: dict = REGIONS) -> None:
-    '''Reliability diagrams per region, one line per method.
+def summary_table(summaries: dict, regions: dict = REGIONS) -> str:
+    '''A plain-text table of ``summarize`` results, one row per label and region.
+
+    ``summaries`` maps a label (e.g. the method) to a ``summarize`` result.
+    Per-case scores are means (medians in brackets) over the subjects; ECE is
+    from the bins summed over them.
+    '''
+    cols = [('cases', 6), ('Dice', 15), ('QU-BraTS', 15), ('AUC Dice', 9), ('AUC FTP', 8),
+            ('AUC FTN', 8), ('ECE', 8), ('ECE .05-.95', 12), ('Spearman', 9)]
+    head = f'{"":<10}{"":<4}' + ''.join(f'{c:>{w}}' for c, w in cols)
+    lines = [head, '-' * len(head)]
+    for label, summary in summaries.items():
+        for r in regions:
+            s = summary[r]
+            cells = [f"{s['dice']['n']}",
+                     f"{s['dice']['mean']:.3g} ({s['dice']['median']:.3g})",
+                     f"{s['score']['mean']:.3g} ({s['score']['median']:.3g})",
+                     f"{s['auc_dice']['mean']:.3g}", f"{s['auc_ftp']['mean']:.3g}",
+                     f"{s['auc_ftn']['mean']:.3g}", f"{s['ece_dataset']:.2g}",
+                     f"{s['ece_intermediate_dataset']:.2g}", f"{s['spearman_u_dice']:.3g}"]
+            lines.append(f'{label:<10}{r:<4}' + ''.join(f'{c:>{w}}' for c, (_, w) in zip(cells, cols)))
+    lines.append('Dice, QU-BraTS: mean (median) over cases. AUC: means over cases. ECE: all brain voxels, and '
+                 'only voxels with region score in (0.05, 0.95] (our cut). Spearman: mean u over the '
+                 'predicted region against Dice.')
+    return '\n'.join(lines)
+
+
+def plot_reliability(results: dict, path: str | Path | None = None, regions: dict = REGIONS,
+                     title: str = 'Reliability of the region scores on the held-out cases') -> None:
+    '''Reliability diagrams per region, one line per method, with the voxel count per bin below.
 
     ``results`` maps a label (e.g. the method) to the per-region reliability
-    counts summed over the subjects of all folds.
+    counts summed over the subjects of all folds. Each
+    method's ECE over all bins and over the bins in ``INTERMEDIATE`` go in the titles.
     '''
     import matplotlib.pyplot as plt
 
-    fig, axes = plt.subplots(1, len(regions), figsize=(5 * len(regions), 4.8))
-    for ax, r in zip(np.atleast_1d(axes), regions):
-        ax.plot([0, 1], [0, 1], color='0.6', ls='--', label='perfect calibration')
-        for label, counts in results.items():
-            q, f, _ = reliability_curve(counts[r])
-            ax.plot(q, f, 'o-', ms=3, label=f'{label} (ECE {ece(counts[r]):.3g})')
-        ax.set_xlim(0, 1)
-        ax.set_ylim(0, 1)
-        ax.set_xlabel(f'mean {r} score in bin (summed softmax outputs)')
-        ax.set_ylabel(f'fraction of voxels in the reference {r}')
-        ax.set_title(f'{r}: brain voxels, equal-width bins')
-        ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.15), fontsize=8)
-    fig.suptitle('Reliability of the region scores on the held-out cases')
-    fig.tight_layout()
+    fig, axes = plt.subplots(2, len(regions), figsize=(4.6 * len(regions), 6.8), sharex='col',
+                             gridspec_kw={'height_ratios': [3, 1.3]}, squeeze=False)
+    handles = {}
+    for j, r in enumerate(regions):
+        top, bottom = axes[0, j], axes[1, j]
+        h = top.plot([0, 1], [0, 1], color='0.6', ls='--', lw=1)[0]
+        handles.setdefault('perfect calibration', h)
+        for i, (label, counts) in enumerate(results.items()):
+            q, f, n = reliability_curve(counts[r])
+            color = f'C{i}'
+            h = top.plot(q, f, 'o-', ms=3.5, color=color)[0]
+            handles.setdefault(f'{label}: observed fraction', h)
+            edges = np.linspace(0, 1, len(n) + 1)
+            h = bottom.stairs(n, edges, color=color, lw=1.5)
+            handles.setdefault(f'{label}: voxels per bin', h)
+        top.set_xlim(0, 1)
+        top.set_ylim(0, 1)
+        top.set_aspect('equal', adjustable='box')
+        top.set_ylabel(f'fraction of voxels in the reference {r}')
+        top.set_title(f'{r}: ECE all bins / ({INTERMEDIATE[0]}, {INTERMEDIATE[1]}]\n' + ', '.join(
+            f'{label} {ece(c[r]):.2g} / {ece(c[r], *INTERMEDIATE):.2g}' for label, c in results.items()),
+            fontsize=10)
+        bottom.set_yscale('log')
+        bottom.set_xlabel(f'mean {r} score in bin (summed softmax outputs)')
+        bottom.set_ylabel('brain voxels per bin')
+    fig.legend(list(handles.values()), list(handles), loc='lower center', ncol=min(len(handles), 3),
+               frameon=False)
+    fig.suptitle(f'{title}, 20 equal-width bins over brain voxels')
+    fig.tight_layout(rect=(0, 0.04 + 0.03 * ((len(handles) - 1) // 3), 1, 0.97))
+    if path:
+        fig.savefig(path, dpi=110, bbox_inches='tight')
+    plt.show()
+
+
+def plot_qubrats_curves(summaries: dict, path: str | Path | None = None, regions: dict = REGIONS,
+                        title: str = 'QU-BraTS filtering curves on the held-out cases') -> None:
+    '''Filtered Dice, FTP ratio and FTN ratio against the threshold tau, per region.
+
+    ``summaries`` maps a label (e.g. the method) to a ``summarize`` result.
+    Lines are means over cases and bands the interquartile range. Voxels with
+    u > tau are filtered, so tau = 100 is no filtering. Methods whose results
+    predate the saved curves are left out.
+    '''
+    import matplotlib.pyplot as plt
+
+    names = {'dice': 'Dice on unfiltered voxels', 'ftp': 'filtered true-positive ratio (FTP)',
+             'ftn': 'filtered true-negative ratio (FTN)'}
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.6))
+    handles, styles = {}, ['-', '--', ':']
+    for i, (label, summary) in enumerate(summaries.items()):
+        for j, r in enumerate(regions):
+            c = summary[r].get('qubrats_curves', {})
+            if not c.get('n'):
+                continue
+            tau = np.asarray(c['thresholds'])
+            for ax, k in zip(axes, names):
+                h = ax.plot(tau, c[k]['mean'], color=f'C{j}', ls=styles[i % 3])[0]
+                ax.fill_between(tau, c[k]['q25'], c[k]['q75'], color=f'C{j}', alpha=0.15, lw=0)
+                handles.setdefault(f'{label}, {r} ({c["n"]} cases)', h)
+    for ax, k in zip(axes, names):
+        ax.set_xlim(100, 0)   # more filtering to the right
+        ax.set_xlabel('uncertainty threshold tau (0 to 100; voxels with u > tau filtered)')
+        ax.set_ylabel(names[k])
+        ax.set_title(names[k])
+    if handles:
+        handles['interquartile range over cases'] = plt.Rectangle((0, 0), 1, 1, color='0.5', alpha=0.3)
+        fig.legend(list(handles.values()), list(handles), loc='lower center',
+                   ncol=min(len(handles), 4), frameon=False)
+    fig.suptitle(f'{title} (lines: mean over cases)')
+    fig.tight_layout(rect=(0, 0.08 + 0.04 * (len(handles) // 4), 1, 0.96))
     if path:
         fig.savefig(path, dpi=110, bbox_inches='tight')
     plt.show()

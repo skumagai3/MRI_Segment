@@ -90,6 +90,16 @@ def test_ece_and_reliability():
     assert c['count'].tolist() == [1, 0, 0, 1]
 
 
+def test_ece_over_a_score_range():
+    # 20 bins; the first and last bins are well calibrated, the middle ones are not.
+    score = np.array([0.01] * 1000 + [0.3] * 10 + [0.99] * 100)
+    truth = np.array([0] * 1000 + [1] * 10 + [1] * 99 + [0])
+    c = unc.reliability_counts(score, truth.astype(bool), bins=20)
+    assert unc.ece(c, *unc.INTERMEDIATE) == pytest.approx(0.7)       # only the 0.3 bin counts
+    assert unc.ece(c) == pytest.approx((1000 * 0.01 + 10 * 0.7 + 100 * 0.0) / 1110, abs=1e-12)
+    assert unc.ece(c, 0.0, 1.0) == unc.ece(c)
+
+
 def qubrats_reference(gt, pred, u, brain, num_points=40):
     '''The official script's make() and AUC, restated with numpy for one region.'''
     eps = np.finfo(np.float32).eps
@@ -181,6 +191,22 @@ def test_evaluate_run_softmax_from_saved_predictions(local, tmp_path):
     # A second call finds everything done.
     again = unc.evaluate_run(out, 'softmax')
     assert again['subjects'] == json.loads((out / 'test_uncertainty_softmax.json').read_text())['subjects']
+    # The per-case QU-BraTS curves are kept, and their summary has the AUCs' thresholds.
+    row = res['subjects'][cases[0]]['regions']['WT']
+    assert len(row['qubrats_curves']['dice']) == 41 and 'ece_intermediate' in row
+    curves = res['summary']['WT']['qubrats_curves']
+    assert curves['n'] == len(cases) and len(curves['thresholds']) == 41
+    assert np.all(np.asarray(curves['ftp']['q25']) <= np.asarray(curves['ftp']['q75']))
+    # Results scored before the curves were kept are scored again; their summary still works.
+    path = out / 'test_uncertainty_softmax.json'
+    old = json.loads(path.read_text())
+    for r in old['subjects'][cases[0]]['regions'].values():
+        del r['qubrats_curves'], r['ece_intermediate']
+    assert unc.summarize(old['subjects'])['WT']['qubrats_curves']['n'] == len(cases) - 1
+    path.write_text(json.dumps(old))
+    redone = unc.evaluate_run(out, 'softmax')
+    assert 'qubrats_curves' in redone['subjects'][cases[0]]['regions']['WT']
+    assert redone['summary']['WT']['qubrats_curves']['n'] == len(cases)
 
 
 def tiny_run(local, tmp_path):
