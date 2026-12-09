@@ -31,7 +31,8 @@ CATEGORY_STYLE = {'region missed': ('C3', 'x'),
                   'low WT Dice': ('C4', 's')}
 
 
-def case_table(scores: dict[int, dict], folds: list[dict], nnunet: dict[int, dict] | None = None) -> list[dict]:
+def case_table(scores: dict[int, dict], folds: list[dict], nnunet: dict[int, dict] | None = None,
+               patient=brats21.patient) -> list[dict]:
     '''One row per held-out case of every fold in ``scores``.
 
     ``scores`` maps a fold to its ``test_scores.json`` contents; ``folds`` is
@@ -40,7 +41,9 @@ def case_table(scores: dict[int, dict], folds: list[dict], nnunet: dict[int, dic
     nnU-Net's per-case scores of it (``per_case`` of ``score_fold``), if
     there are any.
 
-    Each row has the fold, the case, its patient (``brats21.patient``),
+    Each row has the fold, the case, its patient (``patient(case)``; by
+    default ``brats21.patient``, and for the Decathlon data notebook 03 passes
+    the case's brain-mask group, ``msd.case_groups``),
     ``two_scans`` (the patient has more than one scan among all cases),
     ``other_scan_in_training`` (another scan of the patient is in the fold's
     training cases), and for each region R the Dice (``dice_R``), the HD95 of
@@ -52,13 +55,13 @@ def case_table(scores: dict[int, dict], folds: list[dict], nnunet: dict[int, dic
     all_cases = [c for f in folds for c in f['val']]
     scans = {}
     for c in all_cases:
-        scans[brats21.patient(c)] = scans.get(brats21.patient(c), 0) + 1
+        scans[patient(c)] = scans.get(patient(c), 0) + 1
     rows = []
     for fold in sorted(scores):
-        train_patients = {brats21.patient(c) for c in folds[fold]['train']}
+        train_patients = {patient(c) for c in folds[fold]['train']}
         theirs = nnunet.get(fold, {})
         for case, s in sorted(scores[fold]['subjects'].items()):
-            p = brats21.patient(case)
+            p = patient(case)
             row = {'fold': fold, 'case': case, 'patient': p, 'two_scans': scans.get(p, 1) > 1,
                    'other_scan_in_training': p in train_patients}
             for r in REGIONS:
@@ -267,16 +270,19 @@ def _focus_slice(masks: list[np.ndarray]) -> int:
     return int(np.argmax(area)) if area.any() else m.shape[2] // 2
 
 
-def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path], nnunet: dict[str, str | Path | None],
+def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path], nnunet: dict[str, str | Path | None] | None,
                table: dict[str, dict], focus: dict[str, str] | None = None, path: str | Path | None = None,
                channels=('FLAIR', 'T1gd'), row_labels: dict[str, str] | None = None,
                title: str = 'Held-out cases: MRI channels, reference labels and predictions at one axial slice',
-               compact: bool = False, scale_bar_mm: float = 50) -> None:
+               compact: bool = False, scale_bar_mm: float = 50, label_names=brats21.LABELS) -> None:
     '''For each case, one row: two MRI channels, the reference labels, ours and nnU-Net's.
 
     ``ours`` maps a case to its saved prediction (``.npz``, on the brain box),
     ``nnunet`` to nnU-Net's label file (on the original grid, cropped here to
     the brain box) or None, and ``table`` to its row of :func:`case_table`.
+    With ``nnunet=None`` the nnU-Net column is left out (e.g. the Decathlon
+    folds, which nnU-Net hasn't predicted here). ``label_names`` names labels
+    1 to 3 in the legend (``msd.LABELS`` for the Decathlon data).
     The axial slice shown is the one where the reference and our prediction
     together have the most of the region ``focus[case]`` (WT by default).
     ``row_labels`` adds a line above a case's name at the left of its row
@@ -295,8 +301,10 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
     plt = _plt()
     focus = focus or {}
     cmap = ListedColormap(LABEL_COLORS)
-    size = (16.5, 3.9 * len(cases)) if compact else (23, 4.4 * len(cases))
-    fig, axes = plt.subplots(len(cases), 5, figsize=size, squeeze=False)
+    columns = 5 if nnunet is not None else 4
+    width = (16.5 if compact else 23) * columns / 5
+    fig, axes = plt.subplots(len(cases), columns, figsize=(width, (3.9 if compact else 4.4) * len(cases)),
+                             squeeze=False)
     for row, case in zip(axes, cases):
         c = msd.load_case(Path(cache) / f'{case}.npz')
         x, y, box = c['image'], c['labels'], c['box']
@@ -305,7 +313,7 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
         if mine.shape != y.shape:
             raise ValueError(f'{case}: prediction {mine.shape}, labels {y.shape}')
         theirs = None
-        if nnunet.get(case) is not None and Path(nnunet[case]).exists():
+        if nnunet is not None and nnunet.get(case) is not None and Path(nnunet[case]).exists():
             full = np.asarray(nib.load(nnunet[case]).dataobj).astype(np.uint8)
             theirs = full[tuple(slice(int(a), int(b)) for a, b in box)]
         reg = focus.get(case, 'WT')
@@ -326,7 +334,8 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
 
         def d(key):
             return ', '.join(f'{r} {t[f"{key}{r}"]:.2f}' for r in REGIONS)
-        for k, (name, lab) in enumerate((('reference', y), ('our U-Net', mine), ('nnU-Net', theirs)), start=2):
+        shown = [('reference', y), ('our U-Net', mine)] + ([('nnU-Net', theirs)] if nnunet is not None else [])
+        for k, (name, lab) in enumerate(shown, start=2):
             ax = row[k]
             if lab is None:
                 ax.text(0.5, 0.5, 'no nnU-Net prediction\nfor this fold', ha='center', va='center',
@@ -359,7 +368,7 @@ def plot_cases(cases: list[str], cache: str | Path, ours: dict[str, str | Path],
             row[0].set_ylabel(f'{label}{case}\nfold {t["fold"]}, z = {box[2][0] + z} mm\ny (mm)')
             for ax in row:
                 ax.set_xlabel('x (mm)')
-    axes[0][-1].legend(handles=[Patch(color=LABEL_COLORS[i], label=brats21.LABELS[i]) for i in (1, 2, 3)],
+    axes[0][-1].legend(handles=[Patch(color=LABEL_COLORS[i], label=label_names[i]) for i in (1, 2, 3)],
                        loc='upper left', bbox_to_anchor=(1.02, 1), borderaxespad=0, fontsize=9,
                        title='labels (over FLAIR)')
     fig.suptitle(title)

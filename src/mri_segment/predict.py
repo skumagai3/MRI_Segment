@@ -15,6 +15,8 @@ over the 8 axis reflections (nnU-Net's mirroring, arXiv:1904.08128, p. 17);
 
 from __future__ import annotations
 
+import time
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
@@ -89,3 +91,44 @@ def save_nifti(labels: np.ndarray, affine: np.ndarray, path) -> None:
     '''Write a label array as NIfTI with the subject's original affine.'''
     import nibabel as nib
     nib.save(nib.Nifti1Image(labels.astype(np.uint8), affine), str(path))
+
+
+def export_nifti(predictions: str | Path, cache: str | Path, out: str | Path,
+                 values: dict[int, int] | None = None, cases: list[str] | None = None) -> list[str]:
+    '''Write saved predictions as NIfTI label files on each case's original grid.
+
+    ``predictions`` holds the ``<case>.npz`` files of ``train.evaluate_run``
+    (labels on the brain's bounding box). Each is put back on the original
+    image grid with the case's box, shape and affine from the cache
+    (``msd.cache_all``, or ``brats21``'s cache, which has the same layout)
+    and written as ``out/<case>.nii.gz`` (uint8). ``values`` maps our label
+    numbers to the ones to write, e.g. ``brats21.stored_labels()`` for the
+    BraTS 2021 numbering; None keeps ours, which for the Decathlon data is
+    the dataset's own. ``cases`` limits the export; by default every saved
+    prediction. Cases already exported are skipped. Returns the cases written.
+    '''
+    from .msd import _eta, open_npz
+    predictions, cache, out = Path(predictions), Path(cache), Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    if cases is None:
+        cases = sorted(f.stem for f in predictions.glob('*.npz'))
+    todo = [c for c in cases if not (out / f'{c}.nii.gz').exists()]
+    print(f'{len(cases) - len(todo)} of {len(cases)} cases already exported; {len(todo)} to do')
+    lookup = None
+    if values is not None:
+        lookup = np.arange(256, dtype=np.uint8)
+        for ours, theirs in values.items():
+            lookup[ours] = theirs
+    start = time.time()
+    for i, case in enumerate(todo):
+        with np.load(predictions / f'{case}.npz') as f:
+            labels = f['labels']
+        with open_npz(cache / f'{case}.npz') as f:
+            box, shape, affine = f['box'], f['shape'], f['affine']
+        if labels.shape != tuple(int(b - a) for a, b in box):
+            raise ValueError(f'{case}: prediction {labels.shape} does not fit the cached box {box.tolist()}')
+        full = uncrop(labels if lookup is None else lookup[labels], box, shape)
+        save_nifti(full, affine, out / f'{case}.nii.gz')
+        if (i + 1) % 20 == 0 or i + 1 == len(todo):
+            print(f'exported {i + 1} of {len(todo)}; {_eta(i + 1, len(todo), start)}', flush=True)
+    return todo

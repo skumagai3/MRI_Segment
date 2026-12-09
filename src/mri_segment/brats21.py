@@ -178,6 +178,11 @@ def raw_label_values(task: str | Path, case: str) -> list[int]:
     return sorted(int(v) for v in np.unique(y))
 
 
+def stored_labels(layout: str = 'BraTS 2021') -> dict[int, int]:
+    '''Our label numbers mapped back to those a layout stores, e.g. ET 3 -> 4 for BraTS 2021.'''
+    return {ours: stored for stored, ours in LAYOUTS[layout]['labels'].items()}
+
+
 def remap_labels(y: np.ndarray, mapping: dict[int, int], case: str = '') -> np.ndarray:
     '''Renumber stored labels with ``mapping``; any value not in it (other than 0) is an error.'''
     values = set(int(v) for v in np.unique(y))

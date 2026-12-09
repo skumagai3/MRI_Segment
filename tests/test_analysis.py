@@ -116,6 +116,10 @@ def test_plot_cases(tmp_path):
                         {'BraTS-GLI-00001-000': None}, {'BraTS-GLI-00001-000': row}, compact=True,
                         path=tmp_path / 'f.png')
     assert (tmp_path / 'f.png').stat().st_size > 0
+    analysis.plot_cases(['BraTS-GLI-00001-000'], cache, {'BraTS-GLI-00001-000': tmp_path / 'ours.npz'},
+                        None, {'BraTS-GLI-00001-000': row}, label_names=msd.LABELS,
+                        path=tmp_path / 'g.png')         # no nnU-Net column, Decathlon label names
+    assert (tmp_path / 'g.png').stat().st_size > 0
     assert analysis._focus_slice([np.zeros((3, 3, 5), bool)]) == 2
 
 
@@ -132,3 +136,13 @@ def test_ranked_cases():
     assert analysis.ranked_cases(rows, 0, [4]) == [('C1', 4, 4)]
     with pytest.raises(ValueError):
         analysis.ranked_cases(rows, 0, [5])
+
+
+def test_case_table_with_other_grouping():
+    folds = [{'train': ['A', 'B'], 'val': ['C', 'D']}]
+    scores = {0: {'subjects': {'C': subject((100, 90, 0.9), (40, 40, 0.9), (10, 10, 0.9)),
+                               'D': subject((100, 90, 0.9), (40, 40, 0.9), (10, 10, 0.9))}}}
+    group = {'A': 0, 'B': 1, 'C': 0, 'D': 2}.get       # C shares a group with A in training
+    rows = analysis.case_table(scores, folds, patient=group)
+    assert [(r['case'], r['other_scan_in_training']) for r in rows] == [('C', True), ('D', False)]
+    assert all(math.isnan(r['nnunet_dice_WT']) for r in rows)
