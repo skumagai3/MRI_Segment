@@ -118,6 +118,41 @@ nnU-Net trained faster. On a T4 the 27 epochs would take about 2.7 hours,
 estimated from the Decathlon runs below, which used the same network, crops
 and steps per epoch (not measured on this data).
 
+### How sure the U-Net is
+
+For each voxel, the uncertainty of a region is the entropy of the
+network's region score (its softmax outputs summed over the region's
+labels), rescaled to 0 to 100. It comes from the same single prediction as
+the Dice scores above, with no dropout or test-time augmentation
+(`notebooks/06_uncertainty.ipynb`). Two checks, over all 1,251 held-out
+cases:
+
+- The QU-BraTS score (Mehta et al. 2022): voxels above an uncertainty
+  threshold are set aside, and the score rewards a Dice that rises on the
+  voxels left while penalizing correct voxels set aside. 1 is best.
+- Calibration: whether voxels with a region score of, say, 0.7 are in the
+  region 70% of the time, measured with the expected calibration error
+  (ECE; Guo et al. 2017) over brain voxels in 20 equal-width bins.
+
+| Region | QU-BraTS score | ECE, all brain voxels | ECE, scores 0.05 to 0.95 | Spearman, uncertainty vs Dice |
+|---|---|---|---|---|
+| WT | 0.943 | 0.0035 | 0.080 | -0.763 |
+| TC | 0.938 | 0.0025 | 0.15 | -0.835 |
+| ET | 0.921 | 0.0017 | 0.13 | -0.760 |
+
+The QU-BraTS scores are means over cases and differ between folds by a
+standard deviation of at most 0.007. The challenge that introduced the
+score was run on the BraTS 2020 test set, which is no longer available, so
+these can't be compared with its results. The standard ECE is small mostly
+because over 90% of brain voxels have a score near 0 and are indeed
+outside the tumor. Leaving out the lowest and highest bins (my cut, not a
+standard definition) shows that in between the scores are too close to 0
+and 1: they are overconfident. The last column is the rank correlation,
+over cases, between a case's mean uncertainty in its predicted region and
+its Dice: cases with higher uncertainty tend to have a lower Dice.
+
+![Reliability of the region scores over the 1,251 held-out cases](docs/images/reliability_5fold.png)
+
 ## Results on the Medical Segmentation Decathlon
 
 On my own split, grouped by repeated scans: trained on 338 subjects, the
@@ -176,6 +211,7 @@ They're written for Google Colab and run top to bottom with "Run all".
 | `notebooks/03_crop_comparison.ipynb` | Compares 96³ crops at batch 8 (DeepVoid's default) with 128³ crops at batch 2 (nnU-Net's choice for this dataset) |
 | `notebooks/04_brats21_data.ipynb` | Downloads BraTS 2021 from Synapse, caches each case on Google Drive, checks for duplicate scans and makes the folds |
 | `notebooks/05_nnunet_brats21.ipynb` | Trains and scores nnU-Net v2 on the same folds |
+| `notebooks/06_uncertainty.ipynb` | Voxel-wise uncertainty of this U-Net's predictions on the held-out cases, scored with the QU-BraTS score and calibration checks |
 | `notebooks/07_unet_brats21.ipynb` | Trains this U-Net on the BraTS 2021 folds, compares it with nnU-Net and plots the cases it does worst on |
 
 ## References
@@ -227,6 +263,17 @@ used here come from these, as the notebooks say where they're used):
 - Isensee, F., Wald, T., Ulrich, C., et al. 2024, nnU-Net Revisited: A
   Call for Rigorous Validation in 3D Medical Image Segmentation,
   [arXiv:2404.09556](https://arxiv.org/abs/2404.09556)
+
+Uncertainty:
+
+- Mehta, R., Filos, A., Baid, U., et al. 2022, QU-BraTS: MICCAI BraTS 2020
+  Challenge on Quantifying Uncertainty in Brain Tumor Segmentation -
+  Analysis of Ranking Scores and Benchmarking Results, Journal of Machine
+  Learning for Biomedical Imaging 2022:026,
+  [arXiv:2112.10074](https://arxiv.org/abs/2112.10074)
+- Guo, C., Pleiss, G., Sun, Y., Weinberger, K. Q. 2017, On Calibration of
+  Modern Neural Networks, ICML,
+  [arXiv:1706.04599](https://arxiv.org/abs/1706.04599)
 
 DeepVoid:
 
