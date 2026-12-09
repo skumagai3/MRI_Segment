@@ -165,3 +165,19 @@ def test_cache_cases_in_parts(tmp_path):
     u.cache_cases(tmp_path / 'raw', tmp_path / 'cache', ['UCSF-PDGM-0007'])
     assert list(json.loads((tmp_path / 'cache' / 'subjects.json').read_text())) == ['UCSF-PDGM-0005', 'UCSF-PDGM-0007']
     assert set(json.loads((tmp_path / 'cache' / 'orientation.json').read_text())) == {'UCSF-PDGM-0005', 'UCSF-PDGM-0007'}
+
+
+def test_cache_cases_keeps_labels_outside_the_brain(tmp_path):
+    _, y = write_case(tmp_path, 'UCSF-PDGM-0005', np.eye(4), labels_dtype=np.uint8)
+    d = tmp_path / 'pkg' / 'UCSF-PDGM-0005_nifti'
+    y[0:2, 8:10, 5:7] = 2         # edema where all images are 0, beyond the brain box
+    nib.save(nib.Nifti1Image(y, np.eye(4)), d / f'UCSF-PDGM-0005_{u.SEG}.nii.gz')
+    u.organize(tmp_path / 'pkg', tmp_path / 'raw', ['UCSF-PDGM-0005'])
+    with pytest.raises(ValueError):
+        msd.preprocess(tmp_path / 'raw', 'UCSF-PDGM-0005', u.read_case)
+    cached, failures = u.cache_cases(tmp_path / 'raw', tmp_path / 'cache', ['UCSF-PDGM-0005'])
+    assert cached == ['UCSF-PDGM-0005'] and not failures
+    c = msd.load_case(tmp_path / 'cache' / 'UCSF-PDGM-0005.npz')
+    assert c['box'].tolist() == [[0, 18], [2, 22], [2, 14]]
+    assert (c['labels'] > 0).sum() == (y > 0).sum()
+    assert int(c['labelled_outside_brain']) == 2 * 2 * 2

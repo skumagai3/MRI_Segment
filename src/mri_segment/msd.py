@@ -125,18 +125,31 @@ def brain_box(x: np.ndarray) -> tuple[slice, slice, slice]:
     return tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
 
 
-def preprocess(task: str | Path, case: str, read=read_case) -> dict:
+def preprocess(task: str | Path, case: str, read=read_case, labels_outside_box: str = 'error') -> dict:
     '''One case cropped to its brain bounding box, with what is needed to undo the crop.
 
     Intensities are whole numbers in this dataset, so they are stored as int16
     when they fit (checked here), which loses nothing. ``read(task, case)``
     reads a case as in :func:`read_case`; another dataset passes its own
     reader (e.g. :func:`mri_segment.brats21.read_case`).
+
+    Tumor labels outside the brain bounding box would be lost by the crop.
+    With ``labels_outside_box='error'`` (the default) such a case raises a
+    ValueError; with ``'extend'`` the box is widened to hold every labelled
+    voxel too, so nothing is cropped (image voxels there are 0). Either way
+    ``labelled_outside_brain`` counts the labelled voxels where every channel
+    is 0.
     '''
+    if labels_outside_box not in ('error', 'extend'):
+        raise ValueError(f"labels_outside_box must be 'error' or 'extend', not {labels_outside_box!r}")
     x, y, affine = read(task, case)
     box = brain_box(x)
     if (y > 0).sum() != (y[box] > 0).sum():
-        raise ValueError(f'{case}: tumor labels outside the brain bounding box')
+        if labels_outside_box == 'error':
+            raise ValueError(f'{case}: tumor labels outside the brain bounding box')
+        idx = np.argwhere(y > 0)
+        box = tuple(slice(min(s.start, int(a)), max(s.stop, int(b) + 1))
+                    for s, a, b in zip(box, idx.min(0), idx.max(0)))
     xc, yc = x[box], y[box]
     whole = np.array_equal(xc, np.round(xc))
     fits = xc.min() >= np.iinfo(np.int16).min and xc.max() <= np.iinfo(np.int16).max

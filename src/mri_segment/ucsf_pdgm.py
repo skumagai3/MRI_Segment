@@ -319,8 +319,12 @@ def cache_cases(raw: str | Path, folder: str | Path, cases: list[str],
     ``folder/<case>.npz``, skipping those already there.
 
     Unlike ``msd.cache_all``, a case that fails (a missing file, unexpected
-    labels, tumor labels outside the brain) is reported and skipped, and the
-    rest go on. Also records each case's original axcodes and voxel size in
+    labels) is reported and skipped, and the rest go on. A few cases have
+    tumor labels outside the bounding box of the skull-stripped images; for
+    those the box is widened to hold the labels (``msd.preprocess`` with
+    ``labels_outside_box='extend'``), so no label is cropped, and the number
+    of labelled voxels outside the brain is kept in ``labelled_outside_brain``
+    and printed. Also records each case's original axcodes and voxel size in
     ``folder/orientation.json``. Adds the cases cached, and any other case
     in ``folder`` it lacks, to ``folder/subjects.json`` (as ``msd.cache_all``
     writes it), keeping the entries of earlier calls, so the cases can be
@@ -346,7 +350,11 @@ def cache_cases(raw: str | Path, folder: str | Path, cases: list[str],
                 orient[case] = {'axcodes': list(axcodes(header.affine)),
                                 'voxel_mm': [float(z) for z in header.header.get_zooms()[:3]],
                                 'shape': list(header.shape[:3])}
-            msd.save_case(msd.preprocess(raw, case, read), folder / f'{case}.npz')
+            c = msd.preprocess(raw, case, read, labels_outside_box='extend')
+            if c['labelled_outside_brain']:
+                print(f'CHECK: {case}: {c["labelled_outside_brain"]} labelled voxels outside the brain '
+                      '(all four images 0 there); kept and scored')
+            msd.save_case(c, folder / f'{case}.npz')
         except (ValueError, FileNotFoundError) as error:
             failures[case] = str(error)
             print(f'CHECK: {case} not cached: {error}')
